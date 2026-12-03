@@ -1,10 +1,10 @@
-"""amigo's files: finding and summarising the calslope data, and instrument records.
+"""amigo's files: finding and summarising the calslope data, and instrument states.
 
-An instrument record (``<name>.json`` + ``<name>.npz``) holds a model's instrument
+An instrument state (``<name>.json`` + ``<name>.npz``) holds a model's instrument
 and calibrated optics as plain values and construction settings, never Python
-objects. ``save_calibration`` writes one; ``load_calibration`` returns the arguments
+objects. ``save_instrument_state`` writes one; ``load_instrument_state`` returns the arguments
 to build the model from it, e.g. a versioned base model from the ``amigo_files``
-repository: ``load_calibration("amigo_files/v0.1/base_model")``. Custom instruments
+repository: ``load_instrument_state("amigo_files/v0.1/base_model")``. Custom instruments
 need their own record adapter; they are not silently coerced into the standard
 architecture.
 """
@@ -198,7 +198,7 @@ def fingerprint(*objects):
     return digest.hexdigest()
 
 
-# Instrument records
+# Instrument states
 
 
 def _component(value):
@@ -278,7 +278,7 @@ def _aperture(aperture):
     raise TypeError("Custom apertures need an explicit record adapter")
 
 
-# Records written before the global Zernike component was renamed (2026-11) call it
+# Instrument states written before the global Zernike component was renamed (2026-11) call it
 # "filter", with coefficients "filter_coeffs" at "opds.filter.x.x". Read them under the
 # new names.
 _RENAMED = {"filter": "zernike", "filter_coeffs": "zernike_coeffs"}
@@ -409,27 +409,27 @@ def _structure(instrument):
     return fingerprint(eqx.filter(instrument, lambda value: not eqx.is_array(value)))
 
 
-def record_path(path):
-    """Where the instrument record at ``path`` lives: ``<path>.json`` and ``<path>.npz``.
+def instrument_state_path(path):
+    """Where the instrument state at ``path`` lives: ``<path>.json`` and ``<path>.npz``.
 
-    A path naming an existing folder means the record ``calibration`` inside it,
-    which is how records were saved before 2026-11.
+    A path naming an existing folder means the state ``calibration`` inside it,
+    which is how instrument states were saved before 2026-11.
     """
     path = Path(path)
     return path / "calibration" if path.is_dir() else path
 
 
-def save_calibration(path, model):
-    """Save ``model``'s instrument as the record ``<path>.json`` + ``<path>.npz``.
+def save_instrument_state(path, model):
+    """Save ``model``'s instrument state as ``<path>.json`` + ``<path>.npz``.
 
-    For example ``save_calibration("amigo_files/v0.1/base_model", model)``. An
-    existing folder gets the record ``calibration`` inside it (``record_path``).
+    For example ``save_instrument_state("amigo_files/v0.1/base_model", model)``. An
+    existing folder gets the state ``calibration`` inside it (``instrument_state_path``).
     """
-    path = record_path(path)
+    path = instrument_state_path(path)
     instrument = (model.detector, model.ramp_model, model.read)
     settings = _instrument_settings(*instrument)
     if _structure(instrument) != _structure(_construct_instrument(settings)):
-        raise ValueError("Instrument architecture differs from the standard calibration schema")
+        raise ValueError("Instrument architecture differs from the standard instrument schema")
     values = [
         {key: item.get(key) for key in paths} for item, paths in zip(instrument, INSTRUMENT_PATHS)
     ]
@@ -449,19 +449,19 @@ def save_calibration(path, model):
     )
 
 
-def load_calibration(path):
-    """Load the instrument record at ``path`` as model-construction inputs.
+def load_instrument_state(path):
+    """Load the instrument state at ``path`` as model-construction inputs.
 
-    ``path`` names the record (``<path>.json`` + ``<path>.npz``, e.g.
+    ``path`` names the state (``<path>.json`` + ``<path>.npz``, e.g.
     ``amigo_files/v0.1/base_model``), or a folder holding one saved before
-    2026-11 (``record_path``). Keys match the arguments they feed: ``detector``,
+    2026-11 (``instrument_state_path``). Keys match the arguments they feed: ``detector``,
     ``ramp_model``, ``read`` and ``vis_model`` for ``AmigoModel``;
     ``opd_calibration`` for ``AMIOptics``; ``defocus`` maps filter -> value for
     ``params.defocus``. ``vis_model`` is a ``PlaceholderVisModel`` (no visibility
     modulation) until the pipeline builds a basis; it is not part of the saved
     record.
     """
-    record = load_record(record_path(path))
+    record = load_record(instrument_state_path(path))
     fields = {
         "schema",
         "settings",
@@ -472,20 +472,20 @@ def load_calibration(path):
         "defocus",
     }
     if set(record) != fields or record["schema"] != "amigo-instrument-v2":
-        raise ValueError("Expected a plain-value v2 instrument calibration")
+        raise ValueError("Expected a plain-value v2 instrument state")
     if len(record["instrument"]) != 3:
-        raise ValueError("Calibration requires detector, ramp and read records")
+        raise ValueError("An instrument state needs detector, ramp and read values")
     instrument = list(_construct_instrument(record["settings"]))
     for i, (item, paths, values) in enumerate(
         zip(instrument, INSTRUMENT_PATHS, record["instrument"])
     ):
         if set(values) != set(paths) | ({"IPC"} if i == 2 else set()):
-            raise ValueError("Calibration array fields do not match the instrument schema")
+            raise ValueError("Instrument state fields do not match the instrument schema")
         for key in paths:
             value = values[key]
             reference = item.get(key)
             if reference is not None and (value is None or np.shape(reference) != np.shape(value)):
-                raise ValueError(f"Calibration shape mismatch for {key}")
+                raise ValueError(f"Instrument state shape mismatch for {key}")
             item = item.set(key, None if value is None else np.asarray(value))
         if i == 2 and values["IPC"] is not None:
             item = item.set("layers.IPC.ipc", np.asarray(values["IPC"]))

@@ -1,4 +1,4 @@
-"""Instrument records through amigo alone (no amigo-pipeline): save, load and old layouts."""
+"""Instrument states through amigo alone (no amigo-pipeline): save, load and old layouts."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +13,7 @@ import numpy.testing as npt
 import zodiax as zdx
 
 from amigo.detector_models import LinearDetector
-from amigo.files import load_calibration, load_record, save_calibration
+from amigo.files import load_instrument_state, load_record, save_instrument_state
 from amigo.opd import FourierRecipe, OPDCalibration, PTTRecipe
 from amigo.optical_models import DynamicApertureMask
 from amigo.ramp_models import NonLinearRamp
@@ -48,12 +48,12 @@ class FilesRecordTests(unittest.TestCase):
             saved = model(static)
             with TemporaryDirectory() as root:
                 path = Path(root) / "base_model"
-                save_calibration(path, saved)
+                save_instrument_state(path, saved)
                 self.assertEqual(
                     {p.name for p in Path(root).iterdir()}, {"base_model.json", "base_model.npz"}
                 )
                 self.assertEqual(load_record(path)["schema"], "amigo-instrument-v2")
-                loaded = load_calibration(path)
+                loaded = load_instrument_state(path)
             self.assertEqual(loaded["ramp_model"].time_steps, 16)
             self.assertEqual(loaded["read"].layers["IPC"] is not None, static)
             npt.assert_allclose(loaded["detector"].resampler.rotation, 0.7)
@@ -68,11 +68,11 @@ class FilesRecordTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             folder = Path(root) / "old"
             folder.mkdir()
-            save_calibration(folder, saved)
+            save_instrument_state(folder, saved)
             self.assertEqual(
                 {p.name for p in folder.iterdir()}, {"calibration.json", "calibration.npz"}
             )
-            loaded = load_calibration(folder)
+            loaded = load_instrument_state(folder)
         npt.assert_allclose(
             loaded["opd_calibration"].aperture.opd, saved.opd_calibration().aperture.opd
         )
