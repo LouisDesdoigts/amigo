@@ -1,4 +1,5 @@
 import warnings
+from datetime import date
 
 import jax
 import equinox as eqx
@@ -10,11 +11,14 @@ from jax import lax, vmap
 
 # import pkg_resources as pkg
 from importlib import resources
-from .misc import find_position, get_pos, gen_surface, spectral_weights
+from .misc import find_position, get_pos, gen_surface, primary_offset, spectral_weights
 from .ramp_models import Ramp
 from .optical_models import gen_powers
 from .opd import apply_opds
 from .stats import mv_zscore, loglike, tridiagonal_covariance
+
+# The primary dither position every other one is measured from (amigo.misc.primary_offset's label)
+REFERENCE_OFFSET = "x+0p0y+0p0"
 
 # Opt-in: when True, point-source exposures (calibrators, binaries -- anything
 # going through ModelFit.simulate or BinaryFit.simulate) stop blocking their
@@ -33,6 +37,14 @@ ALLOW_CAL_PIXEL_GRADS = False
 # per-hole Zernikes ("aberrations", radial_orders), or the three parts of opd.standard_opds (Fourier and Zernike
 # shared, piston/tip/tilt per key). A parameter exists only for the aliases the aperture has.
 WF_PARAMS = ("aberrations", "fourier_coeffs", "zernike_coeffs", "ptt_coeffs")
+
+
+def observation_date(header):
+    """The exposure's UTC start date, ISO "YYYY-MM-DD", from DATE-OBS (None without one)."""
+    value = header.get("DATE-OBS")
+    if value is None:
+        return None
+    return date.fromisoformat(str(value).strip()[:10]).isoformat()
 
 
 class Exposure(zdx.Base):
@@ -58,12 +70,23 @@ class Exposure(zdx.Base):
     star: str = eqx.field(static=True)
     filename: str = eqx.field(static=True)
     program: str = eqx.field(static=True)
+    date: str | None = eqx.field(static=True)
     observation: str = eqx.field(static=True)
     act_id: str = eqx.field(static=True)
     visit: str = eqx.field(static=True)
     dither: str = eqx.field(static=True)
     POS: str = eqx.field(static=True)
     detector_to_sky_arcsec: tuple | None = eqx.field(default=None, kw_only=True, static=True)
+    # The calibrator epoch whose Fourier wavefront set this exposure uses, when an instrument
+    # record has several (amigo.files.assign_fourier_epochs); None until assigned.
+    fourier_epoch: str | None = eqx.field(default=None, kw_only=True, static=True)
+    # The pupil wheel's reported angle (PWCPOS, deg; None without one) and the primary dither
+    # position (amigo.misc.primary_offset): both set where the exposure sits on the detector
+    pwcpos: float | None = eqx.field(default=None, kw_only=True, static=True)
+    primary_offset: str | None = eqx.field(default=None, kw_only=True, static=True)
+    # Degrees added to the fitted rotation this exposure reads (rotation()), held fixed: e.g.
+    # amigo-pipeline's -(PWCPOS - its calibrators' mean PWCPOS). 0 unless set.
+    rotation_offset: float = eqx.field(default=0.0, kw_only=True, static=True)
 
     def __init__(self, file):
         # Display geometry only: retain the FITS tangent-plane Jacobian, including
@@ -109,10 +132,15 @@ class Exposure(zdx.Base):
         self.star = file[0].header["TARGPROP"]
         self.observation = file[0].header["OBSERVTN"]
         self.program = file[0].header["PROGRAM"]
+        self.date = observation_date(header)
+        self.fourier_epoch = None
         self.act_id = file[0].header["ACT_ID"]
         self.visit = file[0].header["VISITGRP"]
         self.dither = file[0].header["EXPOSURE"]
         self.POS = get_pos(file)
+        self.pwcpos = None if header.get("PWCPOS") is None else float(header["PWCPOS"])
+        self.primary_offset = primary_offset(header)
+        self.rotation_offset = 0.0
         self.calibrator = bool(file[0].header["IS_PSF"])
         self.filename = "_".join(file[0].header["FILENAME"].split("_")[:4])
 
@@ -161,6 +189,11 @@ class Exposure(zdx.Base):
         params["defocus"] = (self.get_key("defocus"), np.array(0.01))
         params["sigmas"] = (self.get_key("sigmas"), np.array(0.0214))  # detector blur, arcsec
         params["rotations"] = (self.get_key("rotations"), np.array(0.0))  # degrees
+        # Fixed offsets of the primary dither position from (0, 0), shared by every exposure
+        # there: the rotation (degrees) and the focus (um) the instrument has at that position
+        if self.primary_offset not in (None, REFERENCE_OFFSET):
+            params["dither_rotation"] = (self.get_key("dither_rotation"), np.array(0.0))
+            params["dither_defocus"] = (self.get_key("dither_defocus"), np.array(0.0))
 
         # Reflectivity
         if self.fit_reflectivity:
@@ -198,6 +231,27 @@ class Exposure(zdx.Base):
     @property
     def key(self):
         return "_".join([self.program, self.observation, self.act_id, self.visit, self.dither])
+
+    def dither_offset(self, model, param):
+        """The primary dither position's offset of `param` ("dither_rotation" or
+        "dither_defocus") from the (0, 0) position, which is the reference: 0 there, for an
+        exposure without a position, and for a model without the parameter."""
+        if self.primary_offset in (None, REFERENCE_OFFSET) or param not in model.params:
+            return 0.0
+        return model.params[param][self.primary_offset]
+
+    def rotation(self, model):
+        """This exposure's rotation (deg): the fitted one it reads, plus its dither position's
+        offset and its fixed offset."""
+        return (
+            model.rotations[self.get_key("rotations")]
+            + self.dither_offset(model, "dither_rotation")
+            + self.rotation_offset
+        )
+
+    def defocus(self, model):
+        """This exposure's focus (um): the fitted one it reads, plus its position's offset."""
+        return model.defocus[self.get_key("defocus")] + self.dither_offset(model, "dither_defocus")
 
     def to_vec(self, image):
         return image[..., *self.support].T
@@ -346,6 +400,9 @@ class ModelFit(Exposure):
         if param in ["biases", "rotations"]:
             return self.program
 
+        if param in ["dither_rotation", "dither_defocus"]:
+            return self.primary_offset
+
         if param == "Teffs":
             return self.star
 
@@ -383,6 +440,8 @@ class ModelFit(Exposure):
             "defocus",
             "rotations",
             "sigmas",
+            "dither_rotation",
+            "dither_defocus",
         ]:
             return f"{param}.{self.get_key(param)}"
 
@@ -432,7 +491,7 @@ class ModelFit(Exposure):
             optics = optics.set("pupil_mask.amp_coeffs", coefficients)
 
         # Set the defocus
-        optics = optics.set("defocus", model.defocus[self.get_key("defocus")])
+        optics = optics.set("defocus", self.defocus(model))
 
         return optics
 
@@ -447,7 +506,7 @@ class ModelFit(Exposure):
         # The detector's resampler turns the whole image about the array centre (model_illuminance),
         # but the mask turns the pattern about the star, not the star: so turn the star back by the
         # same angle first, which also keeps the rotation from pulling on the fitted position.
-        angle = dlu.deg2rad(model.rotations[self.get_key("rotations")])
+        angle = dlu.deg2rad(self.rotation(model))
         x, y = model.positions[self.key]
         c, s = np.cos(angle), np.sin(angle)
         pos = dlu.arcsec2rad(np.array([c * x + s * y, -s * x + c * y]))
@@ -466,9 +525,7 @@ class ModelFit(Exposure):
         # This exposure's rotation, on top of the detector's (the NRM sits in the pupil wheel, which
         # does not come back to exactly the same angle between visits), and its filter's blur
         # (mostly charge diffusion, which depends on how deep the photons are absorbed)
-        detector = model.detector.add(
-            "layers.resampler.rotation", model.rotations[self.get_key("rotations")]
-        )
+        detector = model.detector.add("layers.resampler.rotation", self.rotation(model))
         detector = detector.set("layers.convolution.sigma", model.sigmas[self.get_key("sigmas")])
         psf = detector(psf, return_psf=True)
         return psf.multiply("data", flux)

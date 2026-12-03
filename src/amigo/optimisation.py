@@ -290,6 +290,30 @@ class Coordinates(zdx.Base):
 
         return self.model.set(paths, values)
 
+    def inverse(self, model):
+        """The coordinates z for which self(z) has `model`'s selected parameters."""
+        blocks = []
+        for layout, origin, transform in zip(self.layouts, self.origins, self.transforms):
+            step = layout.flatten(model) - origin
+            # Full transforms keep every direction (_transform checks), so they're square
+            blocks.append(step / transform if transform.ndim == 1 else np.linalg.solve(transform, step))
+        return np.concatenate(blocks)
+
+    def place(self, vector):
+        """The model with `vector` written over the selected parameters as it stands (no origin or
+        transform), e.g. to show a coordinate gradient in the model's own structure."""
+        paths, values, start = [], [], 0
+        for layout in self.layouts:
+            leaves = layout.unflatten(vector[start : start + layout.size])
+            paths.extend(layout.paths)
+            values.extend(leaves[p] for p in layout.paths)
+            start += layout.size
+        return self.model.set(paths, values)
+
+    def read(self, model):
+        """The selected parameters of `model` as one vector, as they stand: the inverse of place."""
+        return np.concatenate([layout.flatten(model) for layout in self.layouts])
+
 
 # Cached optimizer information
 
@@ -810,6 +834,11 @@ def _custom_loss(function, residual, exposures, args, model):
     )
 
 
+def _hook_result(output):
+    """A grad_fn/norm_fn result: the previous Trainer's hooks returned (result, args)."""
+    return output[0] if isinstance(output, tuple) else output
+
+
 @eqx.filter_jit
 def _batch_value_gradient(values, loss, coordinates, names):
     def objective(values):
@@ -1251,6 +1280,8 @@ class Trainer(zdx.Base):
         batches=None,
         tolerance=None,
         callback=None,
+        grad_fn=None,
+        norm_fn=None,
     ):
         """Optax training with one optimizer per named group, including schedules.
 
@@ -1258,6 +1289,15 @@ class Trainer(zdx.Base):
         per epoch. All optimizer states live in normalized coordinates. callback
         receives (model, history_row, aux) after each update. With tolerance=None,
         completion reports epochs_complete, not certified convergence.
+
+        grad_fn(model, grads, args) -> grads, as in the previous Trainer, reweights each
+        epoch's gradient before the update: `grads` is the model with each selected
+        parameter's gradient in its place, in normalized coordinates (so e.g.
+        grads.multiply(path, 0.1) slows one parameter), and the tolerance check uses
+        the gradient before it. norm_fn(model, args) -> model is applied to the model
+        after each update, e.g. to clip a parameter; only the selected parameters'
+        values are kept from it. Either may also return (result, args), as the previous
+        Trainer's did; args is the Trainer's.
         """
         if epochs < 0 or not optimisers:
             raise ValueError("Select optimizers and a nonnegative epoch budget")
@@ -1278,6 +1318,10 @@ class Trainer(zdx.Base):
         initial = {name: np.zeros_like(origin) for name, origin in zip(names, coordinates.origins)}
         vector = lambda values: np.concatenate([values[name] for name in names])
         model_fn = lambda values: coordinates(vector(values))
+        edges = np.cumsum(np.array([0] + [layout.size for layout in coordinates.layouts]))
+        split = lambda flat: {
+            name: flat[int(edges[i]) : int(edges[i + 1])] for i, name in enumerate(names)
+        }
 
         # Canonical MSE uses one global sample count, regardless of batch partition.
         if self.loss_fn is None and self.residual_fn is None:
@@ -1327,8 +1371,15 @@ class Trainer(zdx.Base):
             if epoch == epochs:
                 break
 
+            if grad_fn is not None:
+                grads = coordinates.place(vector(gradient))
+                grads = _hook_result(grad_fn(model_fn(values), grads, self.args))
+                gradient = split(coordinates.read(grads))
             updates, state = update(gradient, state, values)
             values = optax.apply_updates(values, updates)
+            if norm_fn is not None:
+                normed = _hook_result(norm_fn(model_fn(values), self.args))
+                values = split(coordinates.inverse(normed))
             value, aux, gradient = evaluate(values)
             row = _record(coordinates, vector(values), value, step=epoch + 1)
             history.append(row)
