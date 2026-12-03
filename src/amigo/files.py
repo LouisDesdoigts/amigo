@@ -1,11 +1,11 @@
-"""amigo's files: finding and summarising the calslope data, and instrument records.
+"""amigo's files: finding and summarising the calslope data, and instrument states.
 
-An instrument record (``<name>.json`` + ``<name>.npz``) holds a model's instrument
+An instrument state (``<name>.json`` + ``<name>.npz``) holds a model's instrument
 and calibrated optics as plain values and construction settings, never Python
-objects. ``save_calibration`` writes one; ``load_calibration`` returns the arguments
+objects. ``save_instrument_state`` writes one; ``load_instrument_state`` returns the arguments
 to build the model from it, e.g. a versioned base model from the ``amigo_files``
-repository: ``load_calibration("amigo_files/v0.2/base_model")``. amigo 0.2 writes and
-reads schema ``amigo-instrument-v3``; amigo 0.1's records (v2) load with amigo 0.1.
+repository: ``load_instrument_state("amigo_files/v0.2/base_model")``. amigo 0.2 writes and
+reads schema ``amigo-instrument-v3``; amigo 0.1's instrument states (v2) load with amigo 0.1.
 Custom instruments need their own record adapter; they are not silently coerced into
 the standard architecture.
 """
@@ -201,7 +201,7 @@ def fingerprint(*objects):
     return digest.hexdigest()
 
 
-# Instrument records
+# Instrument states
 
 
 def _component(value):
@@ -286,7 +286,7 @@ def _aperture(aperture):
     raise TypeError("Custom apertures need an explicit record adapter")
 
 
-# Records written before the global Zernike component was renamed (2026-11) call it
+# Instrument states written before the global Zernike component was renamed (2026-11) call it
 # "filter", with coefficients "filter_coeffs" at "opds.filter.x.x". Read them under the
 # new names.
 _RENAMED = {"filter": "zernike", "filter_coeffs": "zernike_coeffs"}
@@ -349,11 +349,11 @@ def _restore_aperture(record):
     return aperture
 
 
-# amigo 0.2 writes and reads schema v3. v2 records hold amigo 0.1's instrument (a GaussianJitter
+# amigo 0.2 writes and reads schema v3. v2 states hold amigo 0.1's instrument (a GaussianJitter
 # blur, the 0.1 ramp network and read model), which amigo 0.2 cannot build: amigo 0.1 loads them.
 SCHEMA = "amigo-instrument-v3"
 SCHEMA_V2 = "amigo-instrument-v2"
-RECORD_FIELDS = {
+STATE_FIELDS = {
     "schema",
     "settings",
     "instrument",
@@ -480,8 +480,8 @@ def nearest_epoch(day, epochs):
 def assign_fourier_epochs(exposures, epochs):
     """Copies of ``exposures``, each using the Fourier set of the epoch nearest its own date.
 
-    A v3 record holds one Fourier wavefront set per calibrator epoch (``fourier_epochs`` from
-    ``load_calibration``); its Fourier part is shared by the exposures' ``fourier_epoch``.
+    A v3 state holds one Fourier wavefront set per calibrator epoch (``fourier_epochs`` from
+    ``load_instrument_state``); its Fourier part is shared by the exposures' ``fourier_epoch``.
     Build the model and fit with the returned exposures, not the originals.
     """
     assigned = []
@@ -497,31 +497,31 @@ def _structure(instrument):
     return fingerprint(eqx.filter(instrument, lambda value: not eqx.is_array(value)))
 
 
-def record_path(path):
-    """Where the instrument record at ``path`` lives: ``<path>.json`` and ``<path>.npz``.
+def instrument_state_path(path):
+    """Where the instrument state at ``path`` lives: ``<path>.json`` and ``<path>.npz``.
 
-    A path naming an existing folder means the record ``calibration`` inside it,
-    which is how records were saved before 2026-11.
+    A path naming an existing folder means the state ``calibration`` inside it,
+    which is how instrument states were saved before 2026-11.
     """
     path = Path(path)
     return path / "calibration" if path.is_dir() else path
 
 
-def save_calibration(path, model, fourier_epochs=None):
-    """Save ``model``'s instrument as the record ``<path>.json`` + ``<path>.npz`` (schema v3).
+def save_instrument_state(path, model, fourier_epochs=None):
+    """Save ``model``'s instrument state as ``<path>.json`` + ``<path>.npz`` (schema v3).
 
-    For example ``save_calibration("amigo_files/v0.2/base_model", model)``. An existing folder
-    gets the record ``calibration`` inside it (``record_path``). The record holds the
+    For example ``save_instrument_state("amigo_files/v0.2/base_model", model)``. An existing
+    folder gets the state ``calibration`` inside it (``instrument_state_path``). It holds the
     instrument's construction settings and arrays; the calibrated aperture (hole metrology and
     wavefront modes) with its coefficient groups; ``params["defocus"]`` and the per-filter
     detector blurs ``params["sigmas"]``. A Fourier part shared by ``"fourier_epoch"`` needs
     ``fourier_epochs``, the date of each of its sets: ``{epoch: "YYYY-MM-DD"}``.
     """
-    path = record_path(path)
+    path = instrument_state_path(path)
     instrument = (model.detector, model.ramp_model, model.read)
     settings = _instrument_settings(*instrument)
     if _structure(instrument) != _structure(_construct_instrument(settings)):
-        raise ValueError("Instrument architecture differs from the standard calibration schema")
+        raise ValueError("Instrument architecture differs from the standard instrument schema")
     values = [
         {key: item.get(key) for key in paths} for item, paths in zip(instrument, INSTRUMENT_PATHS)
     ]
@@ -545,43 +545,43 @@ def save_calibration(path, model, fourier_epochs=None):
     )
 
 
-def load_calibration(path):
-    """Load the instrument record at ``path`` as model-construction inputs.
+def load_instrument_state(path):
+    """Load the instrument state at ``path`` as model-construction inputs.
 
-    ``path`` names the record (``<path>.json`` + ``<path>.npz``, e.g.
+    ``path`` names the state (``<path>.json`` + ``<path>.npz``, e.g.
     ``amigo_files/v0.2/base_model``), or a folder holding one saved before 2026-11
-    (``record_path``). Keys match the arguments they feed: ``detector``, ``ramp_model``,
+    (``instrument_state_path``). Keys match the arguments they feed: ``detector``, ``ramp_model``,
     ``read`` and ``vis_model`` for ``AmigoModel``; ``opd_calibration`` for ``AMIOptics``;
     ``defocus`` and ``sigmas`` map keys (filters, in a base model) to starting values for
     ``params.defocus`` and ``params.sigmas``; ``fourier_epochs`` dates each Fourier set
-    (``assign_fourier_epochs``), or is None; ``schema`` is the record's. ``vis_model`` is a
+    (``assign_fourier_epochs``), or is None; ``schema`` is the state's. ``vis_model`` is a
     ``PlaceholderVisModel`` (no visibility modulation) until the pipeline builds a basis; it is
-    not part of the saved record. amigo 0.1's records (v2) load with amigo 0.1 only.
+    not part of the saved state. amigo 0.1's instrument states (v2) load with amigo 0.1 only.
     """
-    record = load_record(record_path(path))
+    record = load_record(instrument_state_path(path))
     if record.get("schema") == SCHEMA_V2:
         raise ValueError(
-            f"{path} is an amigo 0.1 record ({SCHEMA_V2}): load it with amigo 0.1. amigo 0.2 "
+            f"{path} is an amigo 0.1 state ({SCHEMA_V2}): load it with amigo 0.1. amigo 0.2 "
             f"builds only its own instrument ({SCHEMA})"
         )
-    if set(record) != RECORD_FIELDS or record["schema"] != SCHEMA:
-        raise ValueError(f"Expected a plain-value {SCHEMA} instrument record")
+    if set(record) != STATE_FIELDS or record["schema"] != SCHEMA:
+        raise ValueError(f"Expected a plain-value {SCHEMA} instrument state")
     if len(record["instrument"]) != 3:
-        raise ValueError("Calibration requires detector, ramp and read records")
+        raise ValueError("An instrument state needs detector, ramp and read values")
     instrument = list(_construct_instrument(record["settings"]))
     for i, (item, paths, values) in enumerate(
         zip(instrument, INSTRUMENT_PATHS, record["instrument"])
     ):
         if set(values) != set(paths) | ({"IPC"} if i == 2 else set()):
-            raise ValueError("Calibration array fields do not match the instrument schema")
+            raise ValueError("Instrument state fields do not match the instrument schema")
         for key in paths:
             value = values[key]
             reference = item.get(key)
             if reference is not None and (value is None or np.shape(reference) != np.shape(value)):
-                raise ValueError(f"Calibration shape mismatch for {key}")
+                raise ValueError(f"Instrument state shape mismatch for {key}")
             item = item.set(key, None if value is None else np.asarray(value))
         if i == 2 and (values["IPC"] is not None) != record["settings"]["read"]["ipc"]:
-            raise ValueError("The IPC kernel does not match the record's IPC setting")
+            raise ValueError("The IPC kernel does not match the state's IPC setting")
         if i == 2 and values["IPC"] is not None:
             item = item.set("layers.IPC.ipc", np.asarray(values["IPC"]))
         instrument[i] = item

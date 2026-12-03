@@ -1,4 +1,4 @@
-"""Instrument records through amigo alone (no amigo-pipeline): save, load, old layouts, and the
+"""Instrument states through amigo alone (no amigo-pipeline): save, load, old layouts, and the
 choice of Fourier set by exposure date."""
 
 from pathlib import Path
@@ -21,10 +21,10 @@ from amigo.files import (
     SCHEMA,
     _structure,
     assign_fourier_epochs,
-    load_calibration,
+    load_instrument_state,
     load_record,
     nearest_epoch,
-    save_calibration,
+    save_instrument_state,
     save_record,
 )
 from amigo.model_fits import Exposure
@@ -112,12 +112,12 @@ class FilesRecordTests(unittest.TestCase):
             saved = model(static)
             with TemporaryDirectory() as root:
                 path = Path(root) / "base_model"
-                save_calibration(path, saved, fourier_epochs=EPOCHS)
+                save_instrument_state(path, saved, fourier_epochs=EPOCHS)
                 self.assertEqual(
                     {p.name for p in Path(root).iterdir()}, {"base_model.json", "base_model.npz"}
                 )
                 record = load_record(path)
-                loaded = load_calibration(path)
+                loaded = load_instrument_state(path)
             self.assertEqual(record["schema"], SCHEMA)
             self.assertEqual(
                 record["settings"]["ramp"],
@@ -154,11 +154,11 @@ class FilesRecordTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             folder = Path(root) / "old"
             folder.mkdir()
-            save_calibration(folder, saved, fourier_epochs=EPOCHS)
+            save_instrument_state(folder, saved, fourier_epochs=EPOCHS)
             self.assertEqual(
                 {p.name for p in folder.iterdir()}, {"calibration.json", "calibration.npz"}
             )
-            loaded = load_calibration(folder)
+            loaded = load_instrument_state(folder)
         for a, b in zip(
             arrays(saved.opd_calibration()), arrays(loaded["opd_calibration"]), strict=True
         ):
@@ -167,9 +167,9 @@ class FilesRecordTests(unittest.TestCase):
     def test_epoch_sets_need_their_dates(self):
         with TemporaryDirectory() as root:
             with self.assertRaisesRegex(ValueError, "one date per Fourier set"):
-                save_calibration(Path(root) / "base_model", model())
+                save_instrument_state(Path(root) / "base_model", model())
             with self.assertRaisesRegex(ValueError, "one date per Fourier set"):
-                save_calibration(
+                save_instrument_state(
                     Path(root) / "base_model", model(), fourier_epochs={"04481": "2024-05-05"}
                 )
 
@@ -178,7 +178,7 @@ class FilesRecordTests(unittest.TestCase):
             path = Path(root) / "base_model"
             save_record(path, {"schema": "amigo-instrument-v2", "settings": {}})
             with self.assertRaisesRegex(ValueError, "load it with amigo 0.1"):
-                load_calibration(path)
+                load_instrument_state(path)
 
     def test_nearest_fourier_epoch(self):
         self.assertEqual(nearest_epoch("2024-07-10", EPOCHS), "04481")
