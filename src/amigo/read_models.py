@@ -24,11 +24,21 @@ class ReadLayer(DetectorLayer):
 
 
 class DarkCurrent(ReadLayer):
+    """The dark signal of a ramp.
+
+    ``dark_current`` is the rate per group, the same in every group. ``dark_transient`` is the
+    settling after reset: each pixel's extra rate in each of the first group pairs (pair ``k`` runs
+    from group ``k`` to group ``k + 1``), shape ``(pairs, 80, 80)``, on top of ``dark_current``;
+    later pairs have none. With no pairs (the default) the dark is constant along the ramp.
+    """
+
     dark_current: Array
+    dark_transient: Array
     per_pixel: bool
 
-    def __init__(self, dark_current, per_pixel=False):
+    def __init__(self, dark_current, per_pixel=False, transient_pairs=0):
         self.dark_current = np.array(dark_current, float)
+        self.dark_transient = np.zeros((transient_pairs, 80, 80))
         self.per_pixel = per_pixel
 
         if self.per_pixel:
@@ -37,13 +47,21 @@ class DarkCurrent(ReadLayer):
             assert self.dark_current.shape == ()
 
     def apply(self, ramp):
-        group_range = np.arange(len(ramp.data)) + 1
+        ngroups = len(ramp.data)
+        group_range = np.arange(ngroups) + 1
         if self.per_pixel:
             dark_current = self.dark_current * group_range[:, None, None]
-            return ramp.add("data", dark_current)
         else:
-            dark_current = self.dark_current * group_range
-            return ramp.add("data", dark_current[..., None, None])
+            dark_current = (self.dark_current * group_range)[..., None, None]
+        ramp = ramp.add("data", dark_current)
+
+        pairs = len(self.dark_transient)
+        if pairs == 0:
+            return ramp
+        # group g holds the settling of the pairs before it: none in the first group, all of it
+        # from group pairs + 1 on
+        settled = np.concatenate([np.zeros((1, 80, 80)), np.cumsum(self.dark_transient, axis=0)])
+        return ramp.add("data", settled[np.minimum(np.arange(ngroups), pairs)])
 
 
 class IPC(ReadLayer):
@@ -113,6 +131,7 @@ class ReadModel(LayeredDetector):
         one_on_fs=None,
         gain=1.61,
         per_pixel_dark=False,
+        dark_transient_pairs=0,
     ):
 
         if ipc:
@@ -127,7 +146,12 @@ class ReadModel(LayeredDetector):
             dark_current = dark_current * np.ones((80, 80))
 
         layers = [
-            ("read", DarkCurrent(dark_current, per_pixel=per_pixel_dark)),
+            (
+                "read",
+                DarkCurrent(
+                    dark_current, per_pixel=per_pixel_dark, transient_pairs=dark_transient_pairs
+                ),
+            ),
             ("pixel_non_linearity", PixelNonLinearity(gain=gain)),
             ("IPC", ipc),
             ("amplifier", Amplifier(one_on_fs)),

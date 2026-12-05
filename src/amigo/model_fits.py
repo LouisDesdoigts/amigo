@@ -574,7 +574,8 @@ class ModelFit(Exposure):
 
     def nuke_dark_grads(self, model):
         dark_current = lax.stop_gradient(model.dark_current)
-        return model.set("dark_current", dark_current)
+        dark_transient = lax.stop_gradient(model.dark_transient)
+        return model.set(["dark_current", "dark_transient"], [dark_current, dark_transient])
 
     def simulate(self, model, return_slopes=True):
         if not ALLOW_CAL_PIXEL_GRADS:

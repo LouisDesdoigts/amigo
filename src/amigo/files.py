@@ -377,7 +377,7 @@ INSTRUMENT_PATHS = (
         "kernel_model.powers",
         "kernel_model.spatial_encoder.layers.1.weight",
     ),
-    ("dark_current", "gain", "non_linearity", "amplifier.one_on_fs"),
+    ("dark_current", "dark_transient", "gain", "non_linearity", "amplifier.one_on_fs"),
 )
 SETTINGS = {
     "detector": {"kernel_size", "oversample"},
@@ -390,7 +390,7 @@ SETTINGS = {
         "hidden_width",
         "n_hidden_layers",
     },
-    "read": {"ipc", "per_pixel_dark", "poly_order", "amplifier_axis"},
+    "read": {"ipc", "per_pixel_dark", "dark_transient_pairs", "poly_order", "amplifier_axis"},
 }
 
 
@@ -418,6 +418,7 @@ def _instrument_settings(detector, ramp, read):
         "read": {
             "ipc": "IPC" in read.layers,
             "per_pixel_dark": bool(read.layers["read"].per_pixel),
+            "dark_transient_pairs": len(read.layers["read"].dark_transient),
             "poly_order": read.non_linearity.shape[0] + 1,
             "amplifier_axis": read.amplifier.axis,
         },
@@ -437,7 +438,11 @@ def _construct_instrument(settings):
     use_SRF = ramp_settings.pop("use_SRF")
     ramp = NonLinearRamp(**ramp_settings).set("ff_model.use_SRF", use_SRF)
     read_settings = settings["read"]
-    read = ReadModel(ipc=read_settings["ipc"], per_pixel_dark=read_settings["per_pixel_dark"])
+    read = ReadModel(
+        ipc=read_settings["ipc"],
+        per_pixel_dark=read_settings["per_pixel_dark"],
+        dark_transient_pairs=read_settings["dark_transient_pairs"],
+    )
     read = read.set(
         ["layers.pixel_non_linearity", "layers.amplifier"],
         [
