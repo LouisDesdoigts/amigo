@@ -13,6 +13,7 @@ import numpy as np
 
 import amigo
 from amigo.clearp import (
+    CLEARP_DEFAULT_PAD_FACTOR,
     CLEARP_PAR_RADIUS,
     CLEARP_VANE_WIDTH,
     JWST_CIRCUMSCRIBED_DIAMETER,
@@ -20,6 +21,7 @@ from amigo.clearp import (
     DynamicClearPupil,
     OTEPrimary,
     StaticClearPupil,
+    build_clearp_optics,
     clearp_standard_opds,
     prepare_camino_wfs_opd,
 )
@@ -45,7 +47,9 @@ class TestClearpPupil(TestCase):
         primary_ent = np.load(primary_path).astype(np.float64)
         expected_exit = np.flipud(primary_ent)
 
-        pupil = DynamicClearPupil(ote_version="revw", npixels=1024, oversample=3, softness=0.5)
+        pupil = DynamicClearPupil(
+            ote_version="revw", pad_factor=1.0, npixels=1024, oversample=3, softness=0.5
+        )
         ote_exit = np.asarray(pupil.calc_ote_mask())
 
         diff = ote_exit - expected_exit
@@ -62,9 +66,8 @@ class TestClearpPupil(TestCase):
         self.assertGreater(unflipped_rms, 0.15)
 
     def test_flight_ote_smss_area_and_features(self):
-        revw = np.asarray(
-            DynamicClearPupil(ote_version="revw", npixels=256, oversample=3).calc_ote_mask()
-        )
+        pupil_revw = DynamicClearPupil(ote_version="revw", npixels=256, oversample=3)
+        revw = np.asarray(pupil_revw.calc_ote_mask())
         flight = np.asarray(
             DynamicClearPupil(ote_version="flight", npixels=256, oversample=3).calc_ote_mask()
         )
@@ -74,7 +77,7 @@ class TestClearpPupil(TestCase):
         self.assertLess(rel_delta, -0.0005)
         self.assertGreater(rel_delta, -0.0025)
 
-        coords = np.asarray(dlu.pixel_coords(256, JWST_CIRCUMSCRIBED_DIAMETER))
+        coords = np.asarray(dlu.pixel_coords(256, pupil_revw.diameter))
         # Upper half (y > 0.9 m) loses area from diagonal-strut hinge knuckles:
         upper = coords[1] > 0.9
         self.assertLess(float((flight - revw)[upper].sum()), -1.0)
@@ -84,12 +87,11 @@ class TestClearpPupil(TestCase):
 
     def test_clearp_vane_orientations_rotation_sign_and_outer_stop_clipping(self):
         n = 256
-        diam = JWST_CIRCUMSCRIBED_DIAMETER
-        coords = np.asarray(dlu.pixel_coords(n, diam))
+        pupil_zero = DynamicClearPupil(shift=(0.0, 0.0), rotation=0.0, npixels=n, oversample=3)
+        coords = np.asarray(dlu.pixel_coords(n, pupil_zero.diameter))
         xx, yy = coords[0], coords[1]
         rr = np.hypot(xx, yy)
 
-        pupil_zero = DynamicClearPupil(shift=(0.0, 0.0), rotation=0.0, npixels=n, oversample=3)
         par_zero = np.asarray(pupil_zero.calc_par_mask())
 
         # Inside PAR disk (r < 0.95 m): completely occulted (0); open annulus away from vanes: 1.
@@ -139,7 +141,6 @@ class TestClearpPupil(TestCase):
 
     def test_off_optimum_gradients_match_central_finite_differences(self):
         n = 96
-        diam = JWST_CIRCUMSCRIBED_DIAMETER
         lam = 4.3e-6
         ps_rad = dlu.arcsec2rad(0.065524085)
         ps_m = 18e-6
@@ -195,7 +196,7 @@ class TestClearpPupil(TestCase):
         )
 
         def objective(pupil):
-            wf = dl.Wavefront(lam, n, diam).tilt(offset)
+            wf = dl.Wavefront(lam, n, pupil.diameter).tilt(offset)
             wf = dl.Flip(0)(wf)
             wf = pupil(wf)
             psf = 2.7 * to_focal(wf).psf * (n**4)
@@ -267,7 +268,7 @@ class TestClearpPupil(TestCase):
             oversample=2,
             softness=1.2,
         )
-        coords = dlu.pixel_coords(n, JWST_CIRCUMSCRIBED_DIAMETER)
+        coords = dlu.pixel_coords(n, pupil_sym.diameter)
         weight = 1.0 + 0.3 * coords[0] - 0.2 * coords[1] + 0.15 * coords[0] ** 2
 
         @jax.jit
@@ -337,13 +338,12 @@ class TestClearpPupil(TestCase):
         self.assertLess(abs(float(np.sum(metric * z0 * f0))) / 1e-18, 1e-10)
 
         # Plug directly into AMIOptics without modifying AMIOptics or opd.py
-        optics = AMIOptics(
+        optics = build_clearp_optics(
+            pupil_mask=stat,
             nwavels=3,
             filters=["F380M", "F430M", "F480M"],
-            wf_npixels=n,
             psf_npixels=32,
             oversample=2,
-            pupil_mask=stat,
             zernike_coeffs={
                 "F380M": jnp.zeros(6),
                 "F430M": jnp.array([15.0, -10.0, 5.0, 0.0, 0.0, 0.0]),
@@ -362,6 +362,7 @@ class TestClearpPupil(TestCase):
             nwavels=3,
             filters=["F430M"],
             wf_npixels=n,
+            diameter=dyn.diameter,
             psf_npixels=32,
             oversample=2,
             pupil_mask=dyn,
@@ -433,8 +434,12 @@ class TestClearpPupil(TestCase):
         wf_camino = dl.Wavefront(lam, n, diam).add_opd(-jnp.asarray(true_ote_ent))
         wf_camino_exit = dl.Flip(0)(wf_camino)
 
-        pupil_pos = DynamicClearPupil(npixels=n, oversample=2, normalise=False, wfs_opd=wfs_opd)
-        pupil_neg = DynamicClearPupil(npixels=n, oversample=2, normalise=False, wfs_opd=-wfs_opd)
+        pupil_pos = DynamicClearPupil(
+            npixels=n, pad_factor=1.0, oversample=2, normalise=False, wfs_opd=wfs_opd
+        )
+        pupil_neg = DynamicClearPupil(
+            npixels=n, pad_factor=1.0, oversample=2, normalise=False, wfs_opd=-wfs_opd
+        )
         mask = pupil_pos.calc_mask()
 
         wf_amigo_pos = pupil_pos(dl.Flip(0)(dl.Wavefront(lam, n, diam)))
@@ -466,13 +471,28 @@ class TestClearpPupil(TestCase):
         nonzero_vals = upsampled[upsampled > 0]
         np.testing.assert_allclose(nonzero_vals, 50e-9, rtol=1e-12, atol=1e-19)
 
-        # Verify frozen wfs + orthonormal [zernike, ncpa, fourier] layer + AMIOptics integration
+        # Verify frozen padded wfs + orthonormal [zernike, ncpa, fourier] + AMIOptics integration
+        wfs_padded = prepare_camino_wfs_opd(
+            camino_raw_ent,
+            sensing_si_opd_ent=sensing_si_ent,
+            npixels=n,
+            ote_diameter=diam,
+            pad_factor=CLEARP_DEFAULT_PAD_FACTOR,
+            support=supp_ent,
+            project_z1_z4=True,
+        )
+        # Outer padded ring of wfs_padded must be strictly zero
+        self.assertEqual(float(np.max(np.abs(np.asarray(wfs_padded[0, :6, :])))), 0.0)
+        self.assertEqual(float(np.max(np.abs(np.asarray(wfs_padded[0, -6:, :])))), 0.0)
+        self.assertEqual(float(np.max(np.abs(np.asarray(wfs_padded[0, :, :6])))), 0.0)
+        self.assertEqual(float(np.max(np.abs(np.asarray(wfs_padded[0, :, -6:])))), 0.0)
+
         pupil_ncpa = StaticClearPupil(
             npixels=n,
             oversample=2,
             opds="standard",
             fourier_modes=6,
-            wfs_opd=wfs_opd,
+            wfs_opd=wfs_padded,
             include_ncpa=True,
             ncpa_zernikes=tuple(range(11, 23)),
             ncpa_sharing=(),
@@ -488,7 +508,7 @@ class TestClearpPupil(TestCase):
         metric = np.asarray(pupil_metric(pupil_ncpa.sparse_apertures() ** 2))[0]
         all_modes = []
         base_zero = np.asarray(pupil_ncpa.calc_aberrations())
-        np.testing.assert_allclose(base_zero, wfs_opd[0], atol=1e-19)
+        np.testing.assert_allclose(base_zero, wfs_padded[0], atol=1e-19)
         for alias_name in ("zernike_coeffs", "ncpa_coeffs", "fourier_coeffs"):
             vec = pupil_ncpa.get(alias_name)
             for idx in range(len(vec)):
@@ -500,18 +520,85 @@ class TestClearpPupil(TestCase):
         gram = np.einsum("aij,bij,ij->ab", all_modes, all_modes, metric) / 1e-18
         np.testing.assert_allclose(gram, np.eye(len(all_modes)), atol=1e-10)
 
-        # AMIOptics automatically tracks ncpa_coeffs in opd_fits and propagates cleanly
-        optics_ncpa = AMIOptics(
+        # build_clearp_optics automatically tracks padded diameter and ncpa_coeffs in opd_fits
+        optics_ncpa = build_clearp_optics(
+            pupil_mask=pupil_ncpa,
             nwavels=2,
             filters=["F430M", "F480M"],
-            wf_npixels=n,
             psf_npixels=24,
             oversample=2,
-            pupil_mask=pupil_ncpa,
         )
+        self.assertAlmostEqual(optics_ncpa.diameter, pupil_ncpa.diameter)
         self.assertIn("ncpa_coeffs", optics_ncpa.opd_fits)
         opt_480 = optics_ncpa.for_filter("F480M")
         wavels, weights = opt_480.filters["F480M"]
         psf = np.asarray(opt_480.propagate(wavels, weights=weights))
         self.assertEqual(psf.shape, (48, 48))
         self.assertTrue(np.all(np.isfinite(psf)))
+
+    def test_padded_default_grid_prevents_array_edge_clipping_and_preserves_psf_scale(self):
+        n = 192
+        pupil_default = DynamicClearPupil(npixels=n, oversample=2)
+        self.assertAlmostEqual(pupil_default.pad_factor, 1.2)
+        self.assertAlmostEqual(
+            pupil_default.diameter, 1.2 * JWST_CIRCUMSCRIBED_DIAMETER, places=10
+        )
+
+        # Unpadded (pad_factor=1.0) DOES clip the sheared CLEARP PAR stop at the array border:
+        par_unpadded = np.asarray(
+            DynamicClearPupil(npixels=n, pad_factor=1.0, outer_stop="circular").calc_par_mask()
+        )
+        self.assertGreater(float(par_unpadded[:, -1].max()), 0.9)
+        self.assertGreater(float(par_unpadded[0, :].max()), 0.9)
+
+        # Default padded grid (pad_factor=1.2) keeps an all-zero border on all 4 sides for OTE,
+        # nominal-shear CLEARP (tricontagon & circular), 4% extreme shear, and shifted OTE:
+        def max_border(arr, w=8):
+            return float(
+                max(
+                    arr[:w, :].max(),
+                    arr[-w:, :].max(),
+                    arr[:, :w].max(),
+                    arr[:, -w:].max(),
+                )
+            )
+
+        self.assertEqual(max_border(np.asarray(pupil_default.calc_ote_mask())), 0.0)
+        self.assertEqual(max_border(np.asarray(pupil_default.calc_par_mask())), 0.0)
+        self.assertEqual(max_border(np.asarray(pupil_default.calc_mask())), 0.0)
+
+        par_circ_pad = np.asarray(
+            DynamicClearPupil(npixels=n, outer_stop="circular", oversample=2).calc_par_mask()
+        )
+        self.assertEqual(max_border(par_circ_pad), 0.0)
+
+        par_large_shear = np.asarray(
+            DynamicClearPupil(
+                npixels=n, shift=(0.264, -0.264), outer_stop="tricontagon", oversample=2
+            ).calc_par_mask()
+        )
+        self.assertEqual(max_border(par_large_shear, w=4), 0.0)
+
+        ote_shifted = np.asarray(
+            DynamicClearPupil(
+                ote=OTEPrimary(shift=(-0.1605, 0.0931)), npixels=n, oversample=2
+            ).calc_ote_mask()
+        )
+        self.assertEqual(max_border(ote_shifted, w=6), 0.0)
+
+        # Exact physical PSF invariance when matching pupil pixel pitch (160 @ 1.0x == 192 @ 1.2x)
+        p_unpad = StaticClearPupil(npixels=160, pad_factor=1.0, oversample=2, opds=None)
+        p_pad = StaticClearPupil(npixels=192, pad_factor=1.2, oversample=2, opds=None)
+        # Keep opds empty dict so AMIOptics doesn't rebuild standard_opds on p_unpad/p_pad
+        p_unpad = p_unpad.set("opds", {})
+        p_pad = p_pad.set("opds", {})
+        opt_unpad = build_clearp_optics(
+            pupil_mask=p_unpad, nwavels=2, filters=["F430M"], psf_npixels=24, oversample=2
+        ).for_filter("F430M")
+        opt_pad = build_clearp_optics(
+            pupil_mask=p_pad, nwavels=2, filters=["F430M"], psf_npixels=24, oversample=2
+        ).for_filter("F430M")
+        wavs, wts = opt_pad.filters["F430M"]
+        psf_unpad = np.asarray(opt_unpad.propagate(wavs, weights=wts))
+        psf_pad = np.asarray(opt_pad.propagate(wavs, weights=wts))
+        np.testing.assert_allclose(psf_pad, psf_unpad, rtol=1e-12, atol=1e-14)

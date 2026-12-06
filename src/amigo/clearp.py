@@ -21,6 +21,11 @@ Provenance and coordinate conventions
      ``1.12%`` spurious B-segment clipping of STPSF's simplified ``39 mm``
      circular outer edge under flight pupil shear; ``outer_stop="circular"``
      retains STPSF's exact ``39 mm`` circle for regression comparisons).
+   - Default ``pad_factor = 1.2`` (grid width ``diameter = 1.2 * 6.603464 =
+     7.924157 m``, ``[-3.962 m, +3.962 m]``) so neither the sheared ``CLEARP``
+     tricontagon/circle (reaching ``3.63 m`` at nominal shear) nor a shifted OTE
+     primary is ever clipped at the edges of the array, while eliminating
+     periodic Fourier OPD wrap-around across outer mirror segments.
 
 2. **OTE exit-pupil frame alignment & ``camino`` WFS input (`prepare_camino_wfs_opd`)**:
    ``AMIOptics`` applies ``("InvertY", dl.Flip(0))`` immediately upstream of
@@ -69,6 +74,7 @@ from .optical_models import (
 
 __all__ = [
     "JWST_CIRCUMSCRIBED_DIAMETER",
+    "CLEARP_DEFAULT_PAD_FACTOR",
     "NIRISS_PUPIL_MAGNIFICATION",
     "CLEARP_PAR_RADIUS",
     "CLEARP_VANE_WIDTH",
@@ -92,6 +98,7 @@ __all__ = [
     "BaseClearPupil",
     "DynamicClearPupil",
     "StaticClearPupil",
+    "build_clearp_optics",
 ]
 
 
@@ -100,6 +107,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 JWST_CIRCUMSCRIBED_DIAMETER: float = 6.603464
+CLEARP_DEFAULT_PAD_FACTOR: float = 1.2
 NIRISS_INTERNAL_PUPIL_MM: float = 39.0
 NIRISS_PUPIL_MAGNIFICATION: float = JWST_CIRCUMSCRIBED_DIAMETER / NIRISS_INTERNAL_PUPIL_MM
 
@@ -541,7 +549,10 @@ def prepare_camino_wfs_opd(
     sensing_si_opd_ent=None,
     *,
     npixels: int = 1024,
-    diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
+    ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
+    pad_factor: float = CLEARP_DEFAULT_PAD_FACTOR,
+    diameter: float | None = None,
+    ote_shift: tuple[float, float] = (0.0, 0.0),
     support=None,
     project_z1_z4: bool = True,
 ) -> Array:
@@ -551,14 +562,22 @@ def prepare_camino_wfs_opd(
     ----------
     camino_opd_ent : array-like, shape ``(N, N)``, metres
         Retrieved ``camino`` ``aberrations_shared`` (or WSS ``RESULT_PHASE`` in m)
-        in the JWST OTE entrance-pupil frame (``+X = +V2``, ``+Y = +V3``).
+        spanning ``[-0.5 * ote_diameter, +0.5 * ote_diameter]`` in the JWST OTE
+        entrance-pupil frame (``+X = +V2``, ``+Y = +V3``).
     sensing_si_opd_ent : array-like or None, metres
         NIRCam sensing-point SI WFE (``wss_target_phase_fp1.fits`` or ``_fp6`` in m,
         entrance-pupil frame) to subtract before projecting out ``Z1..Z4``.
     npixels : int = 1024
         Target ``amigo`` pupil grid size.
-    diameter : float = 6.603464
-        JWST circumscribed diameter in metres.
+    ote_diameter : float = 6.603464
+        Physical JWST OTE circumscribed diameter in metres spanned by ``camino_opd_ent``.
+    pad_factor : float = 1.2
+        Output pupil grid padding factor relative to ``ote_diameter`` when ``diameter``
+        is not supplied explicitly.
+    diameter : float or None = None
+        Explicit output wavefront grid width in metres (overrides ``pad_factor * ote_diameter``).
+    ote_shift : tuple[float, float] = (0.0, 0.0)
+        Optional ``(shift_x, shift_y)`` OTE centre offset in metres in the exit pupil.
     support : array-like of bool or None
         Entrance-pupil support mask on ``camino_opd_ent``'s grid. If ``None``,
         inferred from ``camino_opd_ent != 0`` (falling back to the circular disc).
@@ -569,14 +588,16 @@ def prepare_camino_wfs_opd(
     Returns
     -------
     wfs_opd : jax.Array, shape ``(1, npixels, npixels)``, metres
-        Frozen OTE wavefront in ``amigo``'s exit-pupil ``(1, npixels, npixels)``
-        window convention (Y-flipped via ``flipud`` with ``+1`` sign, matching
-        ``camino``'s ``opd_phase_sign = -1`` under ``amigo``'s ``add_opd(-opd)``).
+        Frozen OTE wavefront in ``amigo``'s padded exit-pupil ``(1, npixels, npixels)``
+        window convention (Y-flipped via ``y_ent = -(y_exit - sy)`` with ``+1`` sign,
+        matching ``camino``'s ``opd_phase_sign = -1`` under ``amigo``'s ``add_opd(-opd)``).
     """
     opd_ent = onp.asarray(camino_opd_ent, dtype=float)
     if opd_ent.ndim != 2 or opd_ent.shape[0] != opd_ent.shape[1]:
         raise ValueError("camino_opd_ent must be a square 2D array in metres")
     n_in = opd_ent.shape[0]
+    out_diameter = float(ote_diameter) * float(pad_factor) if diameter is None else float(diameter)
+    sx, sy = float(ote_shift[0]), float(ote_shift[1])
 
     if sensing_si_opd_ent is not None:
         si_ent = onp.asarray(sensing_si_opd_ent, dtype=float)
@@ -587,31 +608,47 @@ def prepare_camino_wfs_opd(
     if support is None:
         supp = opd_ent != 0.0
         if not onp.any(supp):
-            coords_in = onp.asarray(dlu.pixel_coords(n_in, diameter))
-            supp = onp.hypot(coords_in[0], coords_in[1]) <= 0.5 * diameter
+            coords_in = onp.asarray(dlu.pixel_coords(n_in, ote_diameter))
+            supp = onp.hypot(coords_in[0], coords_in[1]) <= 0.5 * ote_diameter
     else:
         supp = onp.asarray(support, dtype=bool)
         if supp.shape != (n_in, n_in):
             raise ValueError("support must match camino_opd_ent shape")
 
     if project_z1_z4:
-        coords_in = dlu.pixel_coords(n_in, diameter)
-        z14 = onp.asarray(dlu.zernike_basis([1, 2, 3, 4], coords_in, diameter))
+        coords_in = dlu.pixel_coords(n_in, ote_diameter)
+        z14 = onp.asarray(dlu.zernike_basis([1, 2, 3, 4], coords_in, ote_diameter))
         design = z14[:, supp].T
         coeffs, *_ = onp.linalg.lstsq(design, opd_ent[supp], rcond=None)
         opd_ent = onp.where(supp, opd_ent - onp.tensordot(coeffs, z14, axes=1), 0.0)
     else:
         opd_ent = onp.where(supp, opd_ent, 0.0)
 
-    # Mask-normalised resampling prevents bilinear edge droop across zeroed segment gaps.
-    if n_in == npixels:
-        opd_resampled = opd_ent
-    else:
-        supp_f = supp.astype(float)
-        num = _resample_centered(opd_ent * supp_f, npixels)
-        den = _resample_centered(supp_f, npixels)
-        opd_resampled = onp.where(den > 1e-6, num / onp.maximum(den, 1e-6), 0.0)
-    opd_exit = onp.flipud(opd_resampled)
+    # Exact fast path when grids coincide with zero padding and zero OTE shift
+    if n_in == npixels and abs(out_diameter - ote_diameter) < 1e-12 and sx == 0.0 and sy == 0.0:
+        opd_exit = onp.flipud(opd_ent)
+        return lax.stop_gradient(np.asarray(opd_exit)[None])
+
+    # Map padded exit-pupil coordinates (x_exit, y_exit) -> entrance OTE indices,
+    # using mask-normalised bilinear interpolation with zero padding outside support.
+    xy_out = (onp.arange(npixels, dtype=float) - (npixels - 1) / 2.0) * (out_diameter / npixels)
+    x_ent_1d = xy_out - sx
+    y_ent_1d = -(xy_out - sy)
+    col_in_1d = x_ent_1d * (n_in / ote_diameter) + (n_in - 1) / 2.0
+    row_in_1d = y_ent_1d * (n_in / ote_diameter) + (n_in - 1) / 2.0
+    rr_in, cc_in = onp.meshgrid(row_in_1d, col_in_1d, indexing="ij")
+    sample_coords = np.stack([np.asarray(rr_in), np.asarray(cc_in)], axis=0)
+
+    supp_f = supp.astype(float)
+    num = onp.asarray(
+        map_coordinates(
+            np.asarray(opd_ent * supp_f), sample_coords, order=1, mode="constant", cval=0.0
+        )
+    )
+    den = onp.asarray(
+        map_coordinates(np.asarray(supp_f), sample_coords, order=1, mode="constant", cval=0.0)
+    )
+    opd_exit = onp.where(den > 1e-6, num / onp.maximum(den, 1e-6), 0.0)
     return lax.stop_gradient(np.asarray(opd_exit)[None])
 
 
@@ -731,10 +768,10 @@ class OTEPrimary(zdx.Base):
         self.segment_shape = segment_shape
 
     def transform_global(
-        self, coords: Array, diameter: float = JWST_CIRCUMSCRIBED_DIAMETER
+        self, coords: Array, ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER
     ) -> Array:
         """Apply global OTE translation, CCW rotation, and affine/poly distortion."""
-        radius = 0.5 * diameter
+        radius = 0.5 * ote_diameter
         shifted = coords - self.shift[:, None, None]
         rotated = dlu.rotate_coords(shifted, -np.deg2rad(self.rotation))
         warped = distort_coords(
@@ -748,10 +785,10 @@ class OTEPrimary(zdx.Base):
         self,
         coords: Array,
         clip_dist: float | Array,
-        diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
+        ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
     ) -> Array:
         """Evaluate OTE exit-pupil transmission on an oversampled coordinate grid."""
-        ote_coords = self.transform_global(coords, diameter=diameter)
+        ote_coords = self.transform_global(coords, ote_diameter=ote_diameter)
         centers = zdx.resolve(self.segments)
         nom_centers = np.asarray(JWST_SEGMENT_CENTERS_EXIT, dtype=coords.dtype)
         verts_exit = np.asarray(JWST_SEGMENT_VERTICES_EXIT, dtype=coords.dtype)
@@ -856,10 +893,15 @@ class OTEPrimary(zdx.Base):
         return mask
 
     def segment_supports(
-        self, npixels: int, diameter: float = JWST_CIRCUMSCRIBED_DIAMETER
+        self,
+        npixels: int,
+        diameter: float = JWST_CIRCUMSCRIBED_DIAMETER * CLEARP_DEFAULT_PAD_FACTOR,
+        ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
     ) -> Array:
         """Boolean non-overlapping (18, npixels, npixels) support masks in exit pupil."""
-        coords = self.transform_global(dlu.pixel_coords(npixels, diameter), diameter=diameter)
+        coords = self.transform_global(
+            dlu.pixel_coords(npixels, diameter), ote_diameter=ote_diameter
+        )
         centers = zdx.resolve(self.segments)
         nom_centers = np.asarray(JWST_SEGMENT_CENTERS_EXIT, dtype=coords.dtype)
         verts_exit = np.asarray(JWST_SEGMENT_VERTICES_EXIT, dtype=coords.dtype)
@@ -973,10 +1015,10 @@ class ClearpPARMask(zdx.Base):
         return self.vane_widths.mean()
 
     def transform_coords(
-        self, coords: Array, diameter: float = JWST_CIRCUMSCRIBED_DIAMETER
+        self, coords: Array, ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER
     ) -> Array:
         """Map exit-pupil coordinates into the shifted, rotated CLEARP frame."""
-        radius = 0.5 * diameter
+        radius = 0.5 * ote_diameter
         shifted = coords - self.shift[:, None, None]
         # Negate angle because dLux rotate_coords(+theta) rotates features CW,
         # whereas POPPY / PWCPOS positive rotation is CCW.
@@ -990,10 +1032,10 @@ class ClearpPARMask(zdx.Base):
         self,
         coords: Array,
         clip_dist: float | Array,
-        diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
+        ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
     ) -> Array:
         """Evaluate CLEARP mask transmission on an oversampled coordinate grid."""
-        local = self.transform_coords(coords, diameter=diameter)
+        local = self.transform_coords(coords, ote_diameter=ote_diameter)
         disk_coords = local - self.par_offset[:, None, None]
         par_disk = soft_harmonic_disk(
             disk_coords,
@@ -1012,7 +1054,9 @@ class ClearpPARMask(zdx.Base):
         )
         mask = par_disk * vanes
         if self.outer_stop == "circular":
-            mask = mask * soft_circle_fixed(local, 0.5 * diameter, clip_dist, occulting=False)
+            mask = mask * soft_circle_fixed(
+                local, 0.5 * ote_diameter, clip_dist, occulting=False
+            )
         elif self.outer_stop == "tricontagon":
             mask = mask * _dilated_tricontagon(local, self.tricontagon_margin, clip_dist)
         return mask
@@ -1035,12 +1079,19 @@ class SegmentPTTRecipe(OPDRecipe):
     sharing: tuple = eqx.field(default=("program",), kw_only=True, static=True)
 
     def component(self, aperture):
+        ote_diam = getattr(aperture, "ote_diameter", JWST_CIRCUMSCRIBED_DIAMETER)
         if hasattr(aperture, "ote"):
-            supports = aperture.ote.segment_supports(aperture.npixels, aperture.diameter)
-            centers = np.asarray(zdx.resolve(aperture.ote.segments))
+            supports = aperture.ote.segment_supports(
+                aperture.npixels, diameter=aperture.diameter, ote_diameter=ote_diam
+            )
+            centers = np.asarray(zdx.resolve(aperture.ote.segments)) + np.asarray(
+                aperture.ote.shift
+            )[None]
         else:
             ote = OTEPrimary()
-            supports = ote.segment_supports(aperture.npixels, aperture.diameter)
+            supports = ote.segment_supports(
+                aperture.npixels, diameter=aperture.diameter, ote_diameter=ote_diam
+            )
             centers = np.asarray(JWST_SEGMENT_CENTERS_EXIT)
 
         coords = dlu.pixel_coords(aperture.npixels, aperture.diameter)
@@ -1097,6 +1148,10 @@ def clearp_standard_opds(
     if transmission.ndim == 2:
         transmission = transmission[None]
     coords = dlu.pixel_coords(aperture.npixels, aperture.diameter)[None]
+    ote_diam = getattr(aperture, "ote_diameter", JWST_CIRCUMSCRIBED_DIAMETER)
+    z_coords = (
+        coords - aperture.ote.shift[None, :, None, None] if hasattr(aperture, "ote") else coords
+    )
     weights = transmission**2
 
     opds = {}
@@ -1115,7 +1170,7 @@ def clearp_standard_opds(
     sharing = []
 
     if zernike_indices:
-        global_basis = zernike_opd(coords, zernike_indices, aperture.diameter).M
+        global_basis = zernike_opd(z_coords, zernike_indices, ote_diam).M
         global_basis = project_opd(global_basis, gauge, weights)
         mapping = opd_map(global_basis, weights).set("s", np.array(1e-9))
         opds["zernike"] = zdx.Map(x=mapping, M=global_basis)
@@ -1129,7 +1184,7 @@ def clearp_standard_opds(
             or len(set(ncpa_zernikes)) != len(ncpa_zernikes)
         ):
             raise ValueError("ncpa_zernikes must contain distinct Noll indices >= 5")
-        raw_ncpa = zernike_opd(coords, ncpa_zernikes, aperture.diameter).M
+        raw_ncpa = zernike_opd(z_coords, ncpa_zernikes, ote_diam).M
         ncpa_null = np.concatenate([gauge, *null_blocks]) if null_blocks else gauge
         ncpa_basis = project_opd(raw_ncpa, ncpa_null, weights)
         ncpa_map = opd_map(ncpa_basis, weights, null=ncpa_null).set("s", np.array(1e-9))
@@ -1190,7 +1245,14 @@ class BaseClearPupil(dl.OpticalLayer, zdx.Module):
     amp_coeffs: Array | None = eqx.field(default=None, kw_only=True)
     corners: Array
 
-    def __init__(self, npixels: int, diameter: float, amplitude_orders=None, opds=None):
+    def __init__(
+        self,
+        npixels: int,
+        diameter: float,
+        ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
+        amplitude_orders=None,
+        opds=None,
+    ):
         self.corners = np.array([[0, 0]], dtype=int)
         self.opds = opds
         if amplitude_orders is not None:
@@ -1198,7 +1260,7 @@ class BaseClearPupil(dl.OpticalLayer, zdx.Module):
 
             noll_inds = get_noll_indices(np.arange(amplitude_orders))
             coords = dlu.pixel_coords(npixels, diameter)
-            basis = dlu.zernike_basis(noll_inds, coords, diameter)
+            basis = dlu.zernike_basis(noll_inds, coords, ote_diameter)
             self.amp_basis = basis[None]
             self.amp_coeffs = np.zeros((1, basis.shape[0]))
         else:
@@ -1241,6 +1303,8 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
     size: int = eqx.field(static=True)
     npixels: int = eqx.field(static=True)
     diameter: float = eqx.field(static=True)
+    ote_diameter: float = eqx.field(static=True)
+    pad_factor: float = eqx.field(static=True)
     oversample: int = eqx.field(static=True)
 
     def __init__(
@@ -1260,7 +1324,9 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         outer_stop="tricontagon",
         ote_version="flight",
         segment_shape="exact",
-        diameter=JWST_CIRCUMSCRIBED_DIAMETER,
+        ote_diameter=JWST_CIRCUMSCRIBED_DIAMETER,
+        pad_factor=CLEARP_DEFAULT_PAD_FACTOR,
+        diameter=None,
         npixels=1024,
         oversample=3,
         softness=0.5,
@@ -1281,9 +1347,19 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
             raise ValueError("npixels must be at least 8")
         if oversample < 1:
             raise ValueError("oversample must be a positive integer")
+        if pad_factor < 1.0 and diameter is None:
+            raise ValueError("pad_factor must be >= 1.0")
         softness_arr = np.asarray(softness, dtype=float)
         if bool(softness_arr <= 0):
             raise ValueError("softness must be positive")
+
+        self.ote_diameter = float(ote_diameter)
+        if diameter is None:
+            self.pad_factor = float(pad_factor)
+            self.diameter = self.ote_diameter * self.pad_factor
+        else:
+            self.diameter = float(diameter)
+            self.pad_factor = self.diameter / self.ote_diameter
 
         self.ote = (
             OTEPrimary(ote_version=ote_version, segment_shape=segment_shape)
@@ -1310,7 +1386,6 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         self.normalise = bool(normalise)
         self.npixels = int(npixels)
         self.size = int(npixels)
-        self.diameter = float(diameter)
         self.oversample = int(oversample)
 
         build_standard = opds == "standard"
@@ -1328,6 +1403,7 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         super().__init__(
             npixels=self.npixels,
             diameter=self.diameter,
+            ote_diameter=self.ote_diameter,
             amplitude_orders=amplitude_orders,
             opds=init_opds,
         )
@@ -1383,7 +1459,7 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         if diameter is not None:
             diam = eqx.error_if(
                 np.asarray(diam, dtype=float),
-                diameter != self.diameter,
+                np.abs(diameter - self.diameter) > 1e-9,
                 "Aperture diameter must match its configured diameter",
             )
 
@@ -1392,8 +1468,8 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         coords_hi = dlu.pixel_coords(n_hi, self.diameter)
         clip_dist = self.softness * px_hi
 
-        ote_hi = self.ote.render_oversampled(coords_hi, clip_dist, diameter=self.diameter)
-        par_hi = self.par.render_oversampled(coords_hi, clip_dist, diameter=self.diameter)
+        ote_hi = self.ote.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
+        par_hi = self.par.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
         combined = ote_hi * par_hi
         if oversample > 1:
             return dlu.downsample(combined, oversample, mean=True)
@@ -1406,7 +1482,7 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         n_hi = self.npixels * oversample
         coords_hi = dlu.pixel_coords(n_hi, self.diameter)
         clip_dist = self.softness * (self.diameter / n_hi)
-        ote_hi = self.ote.render_oversampled(coords_hi, clip_dist, diameter=self.diameter)
+        ote_hi = self.ote.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
         return dlu.downsample(ote_hi, oversample, mean=True) if oversample > 1 else ote_hi
 
     @eqx.filter_jit
@@ -1416,7 +1492,7 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         n_hi = self.npixels * oversample
         coords_hi = dlu.pixel_coords(n_hi, self.diameter)
         clip_dist = self.softness * (self.diameter / n_hi)
-        par_hi = self.par.render_oversampled(coords_hi, clip_dist, diameter=self.diameter)
+        par_hi = self.par.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
         return dlu.downsample(par_hi, oversample, mean=True) if oversample > 1 else par_hi
 
     def sparse_apertures(self, npixels=None, diameter=None, oversample=None) -> Array:
@@ -1445,6 +1521,8 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
     size: int = eqx.field(static=True)
     npixels: int = eqx.field(static=True)
     diameter: float = eqx.field(static=True)
+    ote_diameter: float = eqx.field(static=True)
+    pad_factor: float = eqx.field(static=True)
 
     def __init__(
         self, *, transmission=None, aperture: DynamicClearPupil | None = None, **geometry
@@ -1478,6 +1556,8 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
         self.npixels = aperture.npixels
         self.size = aperture.npixels
         self.diameter = aperture.diameter
+        self.ote_diameter = aperture.ote_diameter
+        self.pad_factor = aperture.pad_factor
         for name in ("corners", "amp_basis", "amp_coeffs", "opds", "opd_sharing"):
             setattr(self, name, getattr(aperture, name))
 
@@ -1542,3 +1622,14 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
         if self.normalise:
             return wavefront.normalise()
         return wavefront
+
+
+def build_clearp_optics(pupil_mask=None, **kwargs):
+    """Construct an ``AMIOptics`` instance inheriting ``pupil_mask``'s padded grid diameter."""
+    from .optical_models import AMIOptics
+
+    if pupil_mask is None:
+        pupil_mask = StaticClearPupil(opds="standard")
+    kwargs.setdefault("wf_npixels", pupil_mask.npixels)
+    kwargs.setdefault("diameter", pupil_mask.diameter)
+    return AMIOptics(pupil_mask=pupil_mask, **kwargs)
