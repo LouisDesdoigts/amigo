@@ -6,6 +6,7 @@ import importlib.metadata
 __version__ = importlib.metadata.version("amigo")
 
 __all__ = [
+    "clearp",
     "core_models",
     "optical_models",
     "vis_models",
