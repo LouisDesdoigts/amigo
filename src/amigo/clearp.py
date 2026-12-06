@@ -95,6 +95,8 @@ __all__ = [
     "ClearpPARMask",
     "SegmentPTTRecipe",
     "clearp_standard_opds",
+    "save_clearp_opds",
+    "load_clearp_opds",
     "BaseClearPupil",
     "DynamicClearPupil",
     "StaticClearPupil",
@@ -550,6 +552,7 @@ def prepare_camino_wfs_opd(
     *,
     npixels: int = 1024,
     ote_diameter: float = JWST_CIRCUMSCRIBED_DIAMETER,
+    si_diameter: float | None = None,
     pad_factor: float = CLEARP_DEFAULT_PAD_FACTOR,
     diameter: float | None = None,
     ote_shift: tuple[float, float] = (0.0, 0.0),
@@ -603,7 +606,24 @@ def prepare_camino_wfs_opd(
         si_ent = onp.asarray(sensing_si_opd_ent, dtype=float)
         if si_ent.ndim != 2 or si_ent.shape[0] != si_ent.shape[1]:
             raise ValueError("sensing_si_opd_ent must be a square 2D array in metres")
-        opd_ent = opd_ent - _resample_centered(si_ent, n_in)
+        si_diam = float(ote_diameter) if si_diameter is None else float(si_diameter)
+        if abs(si_diam - ote_diameter) < 1e-12:
+            opd_ent = opd_ent - _resample_centered(si_ent, n_in)
+        else:
+            n_si = si_ent.shape[0]
+            xy_in = (onp.arange(n_in, dtype=float) - (n_in - 1) / 2.0) * (ote_diameter / n_in)
+            idx_si = xy_in * (n_si / si_diam) + (n_si - 1) / 2.0
+            rr_si, cc_si = onp.meshgrid(idx_si, idx_si, indexing="ij")
+            si_resamp = onp.asarray(
+                map_coordinates(
+                    np.asarray(si_ent),
+                    np.stack([np.asarray(rr_si), np.asarray(cc_si)], axis=0),
+                    order=1,
+                    mode="constant",
+                    cval=0.0,
+                )
+            )
+            opd_ent = opd_ent - si_resamp
 
     if support is None:
         supp = opd_ent != 0.0
@@ -952,6 +972,7 @@ class ClearpPARMask(zdx.Base):
     tricontagon_margin: Array
     distortion: PolynomialDistortion
     outer_stop: str = eqx.field(static=True)
+    tricontagon_rotates: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -968,6 +989,7 @@ class ClearpPARMask(zdx.Base):
         tricontagon_margin=CLEARP_TRICONTAGON_MARGIN,
         distortion=None,
         outer_stop="tricontagon",
+        tricontagon_rotates: bool = True,
     ):
         if outer_stop not in ("tricontagon", "circular", "none"):
             raise ValueError("outer_stop must be 'tricontagon', 'circular', or 'none'")
@@ -1008,6 +1030,7 @@ class ClearpPARMask(zdx.Base):
             AffineDistortion(n_holes=1) if distortion is None else distortion
         )
         self.outer_stop = outer_stop
+        self.tricontagon_rotates = bool(tricontagon_rotates)
 
     @property
     def vane_width(self) -> Array:
@@ -1058,7 +1081,12 @@ class ClearpPARMask(zdx.Base):
                 local, 0.5 * ote_diameter, clip_dist, occulting=False
             )
         elif self.outer_stop == "tricontagon":
-            mask = mask * _dilated_tricontagon(local, self.tricontagon_margin, clip_dist)
+            stop_coords = (
+                local
+                if self.tricontagon_rotates
+                else coords - self.shift[:, None, None]
+            )
+            mask = mask * _dilated_tricontagon(stop_coords, self.tricontagon_margin, clip_dist)
         return mask
 
 
@@ -1088,11 +1116,13 @@ class SegmentPTTRecipe(OPDRecipe):
                 aperture.ote.shift
             )[None]
         else:
-            ote = OTEPrimary()
+            ote_sh = getattr(aperture, "ote_shift", (0.0, 0.0))
+            ote_rot = getattr(aperture, "ote_rotation", 0.0)
+            ote = OTEPrimary(shift=ote_sh, rotation=ote_rot)
             supports = ote.segment_supports(
                 aperture.npixels, diameter=aperture.diameter, ote_diameter=ote_diam
             )
-            centers = np.asarray(JWST_SEGMENT_CENTERS_EXIT)
+            centers = np.asarray(JWST_SEGMENT_CENTERS_EXIT) + np.asarray(ote_sh)[None]
 
         coords = dlu.pixel_coords(aperture.npixels, aperture.diameter)
         modes = []
@@ -1105,15 +1135,28 @@ class SegmentPTTRecipe(OPDRecipe):
         return BasisOPD(basis), (1, basis.shape[0])
 
 
+def _extract_ote_pose(aperture) -> tuple[Array, Array]:
+    """Return ``(ote_shift, ote_rotation_deg)`` for either Dynamic or Static pupils."""
+    if hasattr(aperture, "ote"):
+        return np.asarray(aperture.ote.shift, dtype=float), np.asarray(
+            aperture.ote.rotation, dtype=float
+        )
+    sh = getattr(aperture, "ote_shift", (0.0, 0.0))
+    rot = getattr(aperture, "ote_rotation", 0.0)
+    return np.asarray(sh, dtype=float), np.asarray(rot, dtype=float)
+
+
 def clearp_standard_opds(
     aperture,
-    fourier_modes: int = 5,
+    fourier_modes: int | None = None,
     zernike_indices: tuple = DEFAULT_ZERNIKE_INDICES,
     include_segment_ptt: bool = True,
+    orthogonalise_ptt: bool = False,
     wfs_opd: Array | None = None,
     include_ncpa: bool = False,
     ncpa_zernikes: tuple = tuple(range(11, 23)),
     ncpa_sharing: tuple = (),
+    rtol: float = 1e-8,
 ):
     """Construct CLEARP OPD components (optional frozen ``wfs`` + ``ncpa`` + drift).
 
@@ -1130,8 +1173,10 @@ def clearp_standard_opds(
       NIRISS ``SUB80``, orthogonalised under the ``OTE x CLEARP`` pupil metric
       against ``ptt_defocus`` and ``zernike``;
     - ``fourier`` (``()``): higher-spatial-frequency Fourier modes orthogonalised
-      against ``ptt_defocus``, ``zernike``, and ``ncpa``;
-    - ``ptt`` (``("program",)``): 18-segment OTE piston/tip/tilt modes.
+      against ``ptt_defocus``, ``zernike``, ``ncpa`` (and ``ptt`` when
+      ``orthogonalise_ptt=True``);
+    - ``ptt`` (``("program",)``): 18-segment OTE piston/tip/tilt modes (also
+      orthogonalised against ``zernike`` and ``ncpa`` when ``orthogonalise_ptt=True``).
     """
     if zernike_indices and (
         any(j < 5 for j in zernike_indices) or len(set(zernike_indices)) != len(zernike_indices)
@@ -1139,6 +1184,8 @@ def clearp_standard_opds(
         raise ValueError("zernike_indices must contain distinct Noll indices >= 5")
     if not zernike_indices and not include_ncpa:
         raise ValueError("Supply non-empty zernike_indices or set include_ncpa=True")
+    if fourier_modes is None:
+        fourier_modes = 7 if include_ncpa else 5
 
     transmission = (
         aperture.transmission
@@ -1149,9 +1196,12 @@ def clearp_standard_opds(
         transmission = transmission[None]
     coords = dlu.pixel_coords(aperture.npixels, aperture.diameter)[None]
     ote_diam = getattr(aperture, "ote_diameter", JWST_CIRCUMSCRIBED_DIAMETER)
-    z_coords = (
-        coords - aperture.ote.shift[None, :, None, None] if hasattr(aperture, "ote") else coords
-    )
+    ote_sh, ote_rot = _extract_ote_pose(aperture)
+    shifted_z = coords - ote_sh[None, :, None, None]
+    z_coords = dlu.rotate_coords(shifted_z[0], -np.deg2rad(ote_rot))[None]
+    # Expand Zernike unit-disc support by 0.5% so B-segment corner tips at r = 0.5 * D
+    # never suffer discontinuous rho <= 1 boundary truncation.
+    zern_diam = 1.005 * ote_diam
     weights = transmission**2
 
     opds = {}
@@ -1170,9 +1220,9 @@ def clearp_standard_opds(
     sharing = []
 
     if zernike_indices:
-        global_basis = zernike_opd(z_coords, zernike_indices, ote_diam).M
+        global_basis = zernike_opd(z_coords, zernike_indices, zern_diam).M
         global_basis = project_opd(global_basis, gauge, weights)
-        mapping = opd_map(global_basis, weights).set("s", np.array(1e-9))
+        mapping = opd_map(global_basis, weights, rtol=rtol).set("s", np.array(1e-9))
         opds["zernike"] = zdx.Map(x=mapping, M=global_basis)
         null_blocks.append(global_basis)
         sharing.append(("zernike_coeffs", ("filter",)))
@@ -1184,33 +1234,48 @@ def clearp_standard_opds(
             or len(set(ncpa_zernikes)) != len(ncpa_zernikes)
         ):
             raise ValueError("ncpa_zernikes must contain distinct Noll indices >= 5")
-        raw_ncpa = zernike_opd(z_coords, ncpa_zernikes, ote_diam).M
+        raw_ncpa = zernike_opd(z_coords, ncpa_zernikes, zern_diam).M
         ncpa_null = np.concatenate([gauge, *null_blocks]) if null_blocks else gauge
         ncpa_basis = project_opd(raw_ncpa, ncpa_null, weights)
-        ncpa_map = opd_map(ncpa_basis, weights, null=ncpa_null).set("s", np.array(1e-9))
-        # Materialise orthonormalised NCPA shapes for downstream Fourier nulling
+        ncpa_map = opd_map(ncpa_basis, weights, null=ncpa_null, rtol=rtol).set("s", np.array(1e-9))
         ncpa_ortho = np.einsum("km,mhwc->khwc", ncpa_map.M, ncpa_basis)
         opds["ncpa"] = zdx.Map(x=ncpa_map, M=ncpa_basis)
         null_blocks.append(ncpa_ortho)
         ncpa_group = (ncpa_sharing,) if isinstance(ncpa_sharing, str) else tuple(ncpa_sharing)
         sharing.append(("ncpa_coeffs", ncpa_group))
 
+    ptt_built = None
+    if include_segment_ptt:
+        ptt_extra = (
+            np.concatenate(null_blocks) if (orthogonalise_ptt and null_blocks) else None
+        )
+        ptt_built = SegmentPTTRecipe(rtol=rtol).build(aperture, extra_null=ptt_extra)
+        if orthogonalise_ptt:
+            ptt_ortho = np.einsum("km,mij->kij", ptt_built.x.M[:, 0, :], ptt_built.basis)[
+                :, None
+            ]
+            null_blocks.append(ptt_ortho)
+
     extra_null = np.concatenate(null_blocks) if null_blocks else None
     n_null = 4 + (0 if extra_null is None else len(extra_null))
     if fourier_modes**2 <= n_null:
         raise ValueError(
             f"fourier_modes**2 ({fourier_modes**2}) must exceed "
-            f"total gauge + Zernike/NCPA constraints ({n_null})"
+            f"total gauge + orthogonalised constraints ({n_null})"
         )
 
-    fourier = FourierRecipe(n_modes=fourier_modes).build(aperture, extra_null=extra_null)
-    opds = ({k: opds[k] for k in ("wfs",) if k in opds} | {"fourier": fourier} | {
-        k: v for k, v in opds.items() if k != "wfs"
-    })
+    fourier = FourierRecipe(n_modes=fourier_modes, rtol=rtol).build(
+        aperture, extra_null=extra_null
+    )
+    opds = (
+        {k: opds[k] for k in ("wfs",) if k in opds}
+        | {"fourier": fourier}
+        | {k: v for k, v in opds.items() if k != "wfs"}
+    )
     sharing = [("fourier_coeffs", ()), *sharing]
 
-    if include_segment_ptt:
-        opds["ptt"] = SegmentPTTRecipe().build(aperture)
+    if ptt_built is not None:
+        opds["ptt"] = ptt_built
         sharing.append(("ptt_coeffs", ("program",)))
 
     fitted_names = [name for name in opds if name != "wfs"]
@@ -1224,6 +1289,117 @@ def clearp_standard_opds(
     object.__setattr__(result, "opd_sharing", tuple(sharing))
     result.validate_aliases()
     return result
+
+
+def save_clearp_opds(path, aperture, **extra):
+    """Persist CLEARP transmission, grid metadata, and all OPD bases/maps without pickle.
+
+    Stores every sampled basis and eigendecomposition matrix explicitly so Mac CPU
+    and OzSTAR GPU sessions reload bit-identical NCPA, Zernike, Fourier, PTT, and
+    frozen ``wfs`` components without ``eigh`` sign or degenerate-pair rotations.
+    """
+    from .opd import FourierOPD
+
+    opds = aperture.opds or {}
+    transmission = (
+        aperture.transmission
+        if isinstance(aperture, StaticClearPupil)
+        else aperture.calc_mask()
+    )
+    ote_sh, ote_rot = _extract_ote_pose(aperture)
+    payload = {
+        "npixels": onp.array(int(aperture.npixels)),
+        "diameter": onp.array(float(aperture.diameter)),
+        "ote_diameter": onp.array(
+            float(getattr(aperture, "ote_diameter", JWST_CIRCUMSCRIBED_DIAMETER))
+        ),
+        "pad_factor": onp.array(float(getattr(aperture, "pad_factor", 1.0))),
+        "ote_shift": onp.asarray(ote_sh, dtype=float),
+        "ote_rotation": onp.array(float(ote_rot)),
+        "normalise": onp.array(bool(aperture.normalise)),
+        "transmission": onp.asarray(transmission, dtype=float),
+        "opd_names": onp.array(list(opds.keys()), dtype="U32"),
+        "sharing_keys": onp.array([k for k, _ in (aperture.opd_sharing or ())], dtype="U32"),
+        "sharing_vals": onp.array(
+            [":".join(v) for _, v in (aperture.opd_sharing or ())], dtype="U64"
+        ),
+    }
+    for name, comp in opds.items():
+        if name == "wfs":
+            payload["wfs_array"] = onp.asarray(comp, dtype=float)
+        elif isinstance(comp, FourierOPD):
+            payload[f"{name}_kind"] = onp.array("fourier", dtype="U16")
+            payload[f"{name}_n"] = onp.array(int(comp.kx.shape[1]))
+            payload[f"{name}_size"] = onp.array(int(comp.kx.shape[0]))
+            payload[f"{name}_M"] = onp.asarray(comp.x.M, dtype=float)
+            payload[f"{name}_x"] = onp.asarray(comp.x.x, dtype=float)
+        elif isinstance(comp, BasisOPD):
+            payload[f"{name}_kind"] = onp.array("basis", dtype="U16")
+            payload[f"{name}_basis"] = onp.asarray(comp.basis, dtype=float)
+            payload[f"{name}_M"] = onp.asarray(comp.x.M, dtype=float)
+            payload[f"{name}_x"] = onp.asarray(comp.x.x, dtype=float)
+        elif isinstance(comp, zdx.Map):
+            payload[f"{name}_kind"] = onp.array("map", dtype="U16")
+            payload[f"{name}_shapes"] = onp.asarray(comp.M, dtype=float)
+            payload[f"{name}_M"] = onp.asarray(comp.x.M, dtype=float)
+            payload[f"{name}_x"] = onp.asarray(comp.x.x, dtype=float)
+        else:
+            raise TypeError(f"Unsupported OPD component type for {name!r}: {type(comp)}")
+    payload.update(extra)
+    onp.savez(path, **payload)
+
+
+def load_clearp_opds(path) -> "StaticClearPupil":
+    """Reload a portable ``StaticClearPupil`` saved by ``save_clearp_opds``."""
+    from .opd import FourierOPD
+
+    with onp.load(path, allow_pickle=False) as data:
+        npixels = int(data["npixels"])
+        diameter = float(data["diameter"])
+        ote_diameter = float(data["ote_diameter"])
+        ote_shift = tuple(float(v) for v in data["ote_shift"])
+        ote_rotation = float(data["ote_rotation"])
+        normalise = bool(data["normalise"])
+        transmission = onp.asarray(data["transmission"], dtype=float)
+        opds = {}
+        for raw_name in data["opd_names"]:
+            name = str(raw_name)
+            if name == "wfs":
+                opds["wfs"] = lax.stop_gradient(np.asarray(data["wfs_array"], dtype=float))
+                continue
+            kind = str(data[f"{name}_kind"])
+            cmap = zdx.Map(
+                x=np.asarray(data[f"{name}_x"], dtype=float),
+                M=np.asarray(data[f"{name}_M"], dtype=float),
+                s=np.array(1e-9),
+            )
+            if kind == "fourier":
+                opds[name] = FourierOPD(int(data[f"{name}_n"]), int(data[f"{name}_size"]), x=cmap)
+            elif kind == "basis":
+                opds[name] = BasisOPD(np.asarray(data[f"{name}_basis"], dtype=float), x=cmap)
+            elif kind == "map":
+                opds[name] = zdx.Map(x=cmap, M=np.asarray(data[f"{name}_shapes"], dtype=float))
+        sharing = tuple(
+            (str(k), tuple(str(v).split(":")) if str(v) else ())
+            for k, v in zip(data["sharing_keys"], data["sharing_vals"])
+        )
+        aliases = {
+            name + "_coeffs": f"opds.{name}.x.x" for name in opds if name != "wfs"
+        }
+        base_dyn = DynamicClearPupil(
+            ote=OTEPrimary(shift=ote_shift, rotation=ote_rotation),
+            npixels=npixels,
+            ote_diameter=ote_diameter,
+            diameter=diameter,
+            normalise=normalise,
+            opds=None,
+        )
+        pupil = StaticClearPupil(transmission=transmission, aperture=base_dyn)
+        object.__setattr__(pupil, "opds", opds or None)
+        object.__setattr__(pupil, "alias", tuple(sorted(aliases.items())))
+        object.__setattr__(pupil, "opd_sharing", sharing)
+        pupil.validate_aliases()
+        return pupil
 
 
 # ---------------------------------------------------------------------------
@@ -1300,6 +1476,7 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
     par: ClearpPARMask
     softness: Array
     normalise: bool
+    ote_hi_cached: Array | None = eqx.field(default=None)
     size: int = eqx.field(static=True)
     npixels: int = eqx.field(static=True)
     diameter: float = eqx.field(static=True)
@@ -1334,9 +1511,10 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         amplitude_orders=None,
         wfs_opd=None,
         opds=None,
-        fourier_modes=5,
+        fourier_modes=None,
         zernike_indices=DEFAULT_ZERNIKE_INDICES,
         include_segment_ptt=True,
+        orthogonalise_ptt=False,
         include_ncpa=False,
         ncpa_zernikes=tuple(range(11, 23)),
         ncpa_sharing=(),
@@ -1429,6 +1607,7 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
                 fourier_modes=fourier_modes,
                 zernike_indices=zernike_indices,
                 include_segment_ptt=include_segment_ptt,
+                orthogonalise_ptt=orthogonalise_ptt,
                 wfs_opd=wfs_opd,
                 include_ncpa=include_ncpa,
                 ncpa_zernikes=ncpa_zernikes,
@@ -1468,7 +1647,12 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
         coords_hi = dlu.pixel_coords(n_hi, self.diameter)
         clip_dist = self.softness * px_hi
 
-        ote_hi = self.ote.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
+        if self.ote_hi_cached is not None:
+            ote_hi = lax.stop_gradient(self.ote_hi_cached).astype(coords_hi.dtype)
+        else:
+            ote_hi = self.ote.render_oversampled(
+                coords_hi, clip_dist, ote_diameter=self.ote_diameter
+            )
         par_hi = self.par.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
         combined = ote_hi * par_hi
         if oversample > 1:
@@ -1502,6 +1686,21 @@ class DynamicClearPupil(BaseClearPupil, dl.OpticalLayer):
     def calc_transmission(self, npixels=None) -> Array:
         return self.calc_transmission_factor(npixels)
 
+    def freeze_ote(self) -> "DynamicClearPupil":
+        """Cache the oversampled OTE mask (float32, stop-gradient) while keeping PAR live.
+
+        Allows per-visit ``PWCPOS`` PAR-only rotation without rotating the OTE, SMSS,
+        ``wfs`` map, or NCPA layer, while cutting dynamic gradient memory by ~18x.
+        """
+        n_hi = self.npixels * self.oversample
+        coords_hi = dlu.pixel_coords(n_hi, self.diameter)
+        clip_dist = self.softness * (self.diameter / n_hi)
+        ote_hi = self.ote.render_oversampled(coords_hi, clip_dist, ote_diameter=self.ote_diameter)
+        cached = lax.stop_gradient(ote_hi.astype(np.float32))
+        frozen = copy(self)
+        object.__setattr__(frozen, "ote_hi_cached", cached)
+        return frozen
+
     def to_static(self) -> "StaticClearPupil":
         """Freeze the rendered CLEARP transmission, keeping live OPD/amplitude state."""
         return StaticClearPupil(aperture=self)
@@ -1523,6 +1722,8 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
     diameter: float = eqx.field(static=True)
     ote_diameter: float = eqx.field(static=True)
     pad_factor: float = eqx.field(static=True)
+    ote_shift: tuple[float, float] = eqx.field(static=True)
+    ote_rotation: float = eqx.field(static=True)
 
     def __init__(
         self, *, transmission=None, aperture: DynamicClearPupil | None = None, **geometry
@@ -1534,9 +1735,10 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
         pending_wfs = geometry.pop("wfs_opd", None) if aperture is None else None
         pending_alias = geometry.pop("alias", None) if pending_opds is not None else None
         sharing = geometry.pop("opd_sharing", None) if aperture is None else None
-        fourier_modes = geometry.pop("fourier_modes", 5)
+        fourier_modes = geometry.pop("fourier_modes", None)
         zernike_indices = geometry.pop("zernike_indices", DEFAULT_ZERNIKE_INDICES)
         include_segment_ptt = geometry.pop("include_segment_ptt", True)
+        orthogonalise_ptt = geometry.pop("orthogonalise_ptt", False)
         include_ncpa = geometry.pop("include_ncpa", False)
         ncpa_zernikes = geometry.pop("ncpa_zernikes", tuple(range(11, 23)))
         ncpa_sharing = geometry.pop("ncpa_sharing", ())
@@ -1558,6 +1760,9 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
         self.diameter = aperture.diameter
         self.ote_diameter = aperture.ote_diameter
         self.pad_factor = aperture.pad_factor
+        ote_sh, ote_rot = _extract_ote_pose(aperture)
+        self.ote_shift = (float(ote_sh[0]), float(ote_sh[1]))
+        self.ote_rotation = float(ote_rot)
         for name in ("corners", "amp_basis", "amp_coeffs", "opds", "opd_sharing"):
             setattr(self, name, getattr(aperture, name))
 
@@ -1573,6 +1778,7 @@ class StaticClearPupil(BaseClearPupil, dl.TransmissiveLayer):
                 fourier_modes=fourier_modes,
                 zernike_indices=zernike_indices,
                 include_segment_ptt=include_segment_ptt,
+                orthogonalise_ptt=orthogonalise_ptt,
                 wfs_opd=pending_wfs,
                 include_ncpa=include_ncpa,
                 ncpa_zernikes=ncpa_zernikes,

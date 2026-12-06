@@ -2,6 +2,8 @@
 
 import gc
 from importlib import resources
+import os
+import tempfile
 from unittest import TestCase
 
 import dLux as dl
@@ -23,7 +25,9 @@ from amigo.clearp import (
     StaticClearPupil,
     build_clearp_optics,
     clearp_standard_opds,
+    load_clearp_opds,
     prepare_camino_wfs_opd,
+    save_clearp_opds,
 )
 from amigo.opd import ptt_defocus, pupil_metric
 from amigo.optical_models import AMIOptics
@@ -602,3 +606,146 @@ class TestClearpPupil(TestCase):
         psf_unpad = np.asarray(opt_unpad.propagate(wavs, weights=wts))
         psf_pad = np.asarray(opt_pad.propagate(wavs, weights=wts))
         np.testing.assert_allclose(psf_pad, psf_unpad, rtol=1e-12, atol=1e-14)
+
+    def test_opus_review_fixes_x_parity_freeze_ote_and_portable_save_load(self):
+        n = 80
+        diam = JWST_CIRCUMSCRIBED_DIAMETER
+        lam = 4.3e-6
+
+        # 1. X-asymmetric + Y-asymmetric focal-plane intensity check against camino's MFT/LCT
+        pupil_ref = DynamicClearPupil(
+            npixels=n, pad_factor=1.0, oversample=2, normalise=True
+        )
+        supp_exit = np.asarray(pupil_ref.ote.segment_supports(n, diameter=diam, ote_diameter=diam))
+        supp_ent_all = np.flip(supp_exit.any(axis=0), axis=0)
+        # Segment C2-10 sits at +X = +2.286 m, Y = 0 (index 13), breaking x -> -x mirror symmetry!
+        c2_10_ent = np.flipud(supp_exit[13])
+        coords_ent = np.asarray(dlu.pixel_coords(n, diam))
+        z_raw = dlu.zernike_basis(list(range(1, 11)), coords_ent, 1.005 * diam)
+        z_ent = np.asarray(z_raw) * np.sqrt(supp_ent_all.sum())
+        # Strong horizontal coma (Z8, index 7) + vertical coma (Z7, index 6) + C2-10 step
+        raw_asym = np.where(
+            supp_ent_all,
+            220e-9 * z_ent[7] - 140e-9 * z_ent[6] + 190e-9 * z_ent[9] + 310e-9 * c2_10_ent,
+            0.0,
+        )
+        c14, *_ = np.linalg.lstsq(z_ent[:4, supp_ent_all].T, raw_asym[supp_ent_all], rcond=None)
+        asym_ent = np.where(
+            supp_ent_all, raw_asym - np.tensordot(c14, z_ent[:4], axes=1), 0.0
+        )
+
+        wfs_amigo = prepare_camino_wfs_opd(
+            asym_ent,
+            npixels=n,
+            ote_diameter=diam,
+            pad_factor=1.0,
+            support=supp_ent_all,
+            project_z1_z4=False,
+        )
+        mask_exit = np.asarray(pupil_ref.calc_mask())
+
+        # Exact camino pupil_field + abcdlux_patch MFT (alpha = -2*pi / (lam * f), defocus = 0)
+        ps_rad = dlu.arcsec2rad(0.065524085 / 2)
+        ps_m = 18e-6 / 2
+        fl = ps_m / ps_rad
+        u_camino = mask_exit.astype(np.complex128)
+        u_camino = u_camino / np.linalg.norm(u_camino)
+        u_camino = u_camino * np.exp(-1j * (2.0 * np.pi / lam) * np.flipud(asym_ent))
+        x_in = np.asarray(dlu.nd_coords(n, diam / n))
+        x_out = np.asarray(dlu.nd_coords(32, ps_m))
+        dx_in = diam / n
+        alpha = -2.0 * np.pi / (lam * fl)
+        k1d = np.exp(1j * alpha * (x_out[:, None] * x_in[None, :])) * dx_in
+        u_img_camino = (k1d @ (u_camino @ k1d.T)) * (1.0 / (1j * lam * fl)) * (ps_m / dx_in)
+        psf_camino = np.abs(u_img_camino) ** 2
+
+        p_amigo = DynamicClearPupil(
+            npixels=n, pad_factor=1.0, oversample=2, normalise=True, wfs_opd=wfs_amigo
+        ).set("opds", {"wfs": wfs_amigo})
+        opt_amigo = AMIOptics(
+            nwavels=1,
+            filters=["F430M"],
+            wf_npixels=n,
+            diameter=diam,
+            psf_npixels=16,
+            oversample=2,
+            psf_upsample=1,
+            defocus=0.0,
+            pupil_mask=p_amigo,
+        ).for_filter("F430M")
+        psf_amigo = np.asarray(opt_amigo.propagate_mono(lam))
+        np.testing.assert_allclose(psf_amigo, psf_camino, rtol=1e-11, atol=1e-13)
+
+        # Confirm that rot180 (wrong X-parity) visibly mirrors the asymmetric coma tail & fails!
+        wfs_rot180 = jnp.asarray(np.rot90(asym_ent, 2))[None]
+        p_rot180 = p_amigo.set("opds", {"wfs": wfs_rot180})
+        psf_rot180 = np.asarray(opt_amigo.set("pupil_mask", p_rot180).propagate_mono(lam))
+        x_parity_rel_err = np.linalg.norm(psf_rot180 - psf_camino) / np.linalg.norm(psf_camino)
+        self.assertGreater(float(x_parity_rel_err), 0.15)
+
+        # 2. freeze_ote() matches full DynamicClearPupil and differentiates PAR rotation cleanly
+        dyn_full = DynamicClearPupil(npixels=64, oversample=2, rotation=2.1)
+        dyn_frozen = dyn_full.freeze_ote()
+        np.testing.assert_allclose(dyn_frozen.calc_mask(), dyn_full.calc_mask(), atol=1e-6)
+        ramp_1d = jnp.linspace(0.5, 1.5, 64)
+        g_rot = float(
+            jax.grad(lambda r: jnp.sum(dyn_frozen.set("rotation", r).calc_mask() * ramp_1d))(2.1)
+        )
+        self.assertTrue(np.isfinite(g_rot) and abs(g_rot) > 1e-5)
+
+        # 3. orthogonalise_ptt=True + shifted/rotated OTE + portable save/load round-trip
+        dyn_pose = DynamicClearPupil(
+            ote=OTEPrimary(shift=(0.04, -0.03), rotation=1.2),
+            npixels=64,
+            oversample=2,
+        )
+        stat_ortho = StaticClearPupil(
+            aperture=dyn_pose,
+        )
+        stat_ortho = clearp_standard_opds(
+            stat_ortho,
+            fourier_modes=9,
+            include_ncpa=True,
+            include_segment_ptt=True,
+            orthogonalise_ptt=True,
+            wfs_opd=jnp.ones((1, 64, 64)) * 12e-9,
+        )
+        self.assertEqual(stat_ortho.ote_shift, (0.04, -0.03))
+        self.assertAlmostEqual(stat_ortho.ote_rotation, 1.2)
+
+        # Check cross-orthogonality between zernike, ncpa, ptt, and fourier simultaneously!
+        metric = np.asarray(pupil_metric(stat_ortho.sparse_apertures() ** 2))[0]
+        base0 = np.asarray(stat_ortho.calc_aberrations())
+        sample_modes = []
+        for alias_name in ("zernike_coeffs", "ncpa_coeffs", "ptt_coeffs", "fourier_coeffs"):
+            vec = stat_ortho.get(alias_name)
+            for idx in range(min(3, len(vec))):
+                u = jnp.zeros_like(vec).at[idx].set(1.0)
+                sample_modes.append(
+                    np.asarray(stat_ortho.set(alias_name, u).calc_aberrations()) - base0
+                )
+        sample_modes = np.stack(sample_modes)
+        gram4 = np.einsum("aij,bij,ij->ab", sample_modes, sample_modes, metric) / 1e-18
+        np.testing.assert_allclose(gram4, np.eye(len(sample_modes)), atol=1e-9)
+
+        # Set nonzero coefficients and verify portable .npz round-trip without pickle
+        populated = stat_ortho.set(
+            ["zernike_coeffs", "ncpa_coeffs", "fourier_coeffs", "ptt_coeffs"],
+            [
+                jnp.arange(1.0, 7.0),
+                -0.5 * jnp.arange(1.0, 13.0),
+                0.2 * jnp.ones_like(stat_ortho.get("fourier_coeffs")),
+                -0.3 * jnp.ones_like(stat_ortho.get("ptt_coeffs")),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npz_path = os.path.join(tmpdir, "clearp_cal.npz")
+            save_clearp_opds(npz_path, populated)
+            reloaded = load_clearp_opds(npz_path)
+        self.assertEqual(reloaded.ote_shift, populated.ote_shift)
+        self.assertAlmostEqual(reloaded.ote_rotation, populated.ote_rotation)
+        self.assertEqual(reloaded.opd_sharing, populated.opd_sharing)
+        np.testing.assert_allclose(reloaded.transmission, populated.transmission, atol=1e-15)
+        np.testing.assert_allclose(
+            reloaded.calc_aberrations(), populated.calc_aberrations(), rtol=1e-13, atol=1e-18
+        )
