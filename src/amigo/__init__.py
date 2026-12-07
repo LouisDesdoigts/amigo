@@ -3,7 +3,10 @@
 import importlib
 import importlib.metadata
 
-__version__ = importlib.metadata.version("amigo")
+try:
+    __version__ = importlib.metadata.version("amigo")
+except importlib.metadata.PackageNotFoundError:
+    __version__ = "0.2.0.dev0"
 
 __all__ = [
     "clearp",
