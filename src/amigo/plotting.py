@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 from jax import numpy as np, random as jr, scipy as jsp
 import dLux.utils as dlu
 import matplotlib.pyplot as plt
@@ -38,6 +39,7 @@ def summarise_fit(
     model,
     exposure,
     residuals=False,
+    top_group=False,
     histograms=False,
     flat_field=False,
     up_the_ramp=False,
@@ -55,7 +57,8 @@ def summarise_fit(
     inferno = colormaps["inferno"]
     seismic = colormaps["seismic"]
 
-    slopes = exposure(model)
+    ramp = exposure(model, return_slopes=False)
+    slopes = np.diff(ramp, axis=0)
     data = exposure.slopes
     residual = data - slopes
 
@@ -72,7 +75,19 @@ def summarise_fit(
     norm_res_vec = norm_res_vec[~np.isnan(norm_res_vec)]
     norm_res_vec = norm_res_vec[~np.isinf(norm_res_vec)]
 
-    x = np.nanmax(np.abs(norm_res_vec))
+    # norm_res_vec can come back empty (nanmax then errors on a zero-size array,
+    # not just returning nan): seen with use_cov=True, where loglike_im -- unlike
+    # mv_zscore, still always uses the full covariance matrix regardless of
+    # use_cov -- came back NaN for every pixel of a flat exposure, most likely a
+    # near-singular/non-positive-definite SLOPE_COV for that exposure rather than
+    # anything use_cov=True itself does wrong. This is a diagnostic plot, not the
+    # training loss, so fall back to a fixed range rather than crashing the run
+    # over one exposure's plot; the empty-residuals case is still visible in the
+    # printed "sigma" text below reading as nan.
+    if norm_res_vec.size == 0:
+        x = 5.0
+    else:
+        x = np.nanmax(np.abs(norm_res_vec))
     xs = np.linspace(-x, x, 200)
     ys = jsp.stats.norm.pdf(xs)
 
@@ -120,6 +135,35 @@ def summarise_fit(
             plt.close()
         else:
             plt.show()
+
+        if top_group:
+            fig, ax = plt.subplots(1, 3, figsize=(12, 2.5))
+            data_top_group = np.where(exposure.badpix, np.nan, exposure.ramp[-1])
+            im = ax[0].imshow(data_top_group, inferno, norm=colors.PowerNorm(pow))
+            ax[0].set(title=f"Top group ({exposure.ngroups}) of data ramp")
+            fig.colorbar(im)
+
+            im = ax[1].imshow(ramp[-1], inferno, norm=colors.PowerNorm(pow))
+            ax[1].set(title=f"Top group ({exposure.ngroups}) of model ramp")
+            fig.colorbar(im)
+
+            hist_kwargs = {"bins": 100, "log": True}
+            ax[2].hist(data_top_group.ravel(), label="Data", **hist_kwargs)
+            ax[2].hist(ramp[-1].ravel(), label="Model", **hist_kwargs)
+            ax[2].set(
+                title="Top group histograms",
+                xlim=(0, 2**16),
+            )
+            peak = np.nanmax(data_top_group)
+            ax[2].axvline(peak, color="k", linestyle="--", label=f"Peak: {peak:.0f}")
+            ax[2].legend()
+
+            plt.tight_layout()
+            if save_path is not None:
+                plt.savefig(os.path.join(save_path, f"topgroup_{exposure.key}.png"))
+                plt.close()
+            else:
+                plt.show()
 
         if residuals:
             norm = colors.PowerNorm(gamma=pow, vmin=-vmin, vmax=vmax)
@@ -243,18 +287,15 @@ def summarise_fit(
 
     if aberrations:
         # Get the AMI mask and applied mask
-        pupil_mask = model.optics.pupil_mask
-        pupil_mask = pupil_mask.set(
-            "abb_coeffs", model.aberrations[exposure.get_key("aberrations")]
-        )
-        if hasattr(model, "reflectivity"):
-            pupil_mask = pupil_mask.set(
-                "amp_coeffs", model.reflectivity[exposure.get_key("reflectivity")]
-            )
+        pupil_mask = exposure.update_optics(model).pupil_mask
 
         optics = model.optics
-        amp = pupil_mask.calc_transmission()
-        mask = pupil_mask.calc_mask(optics.wf_npixels, optics.diameter)
+        if hasattr(pupil_mask, "calc_mask"):
+            amp = pupil_mask.calc_transmission(optics.wf_npixels)
+            mask = pupil_mask.calc_mask(optics.wf_npixels, optics.diameter)
+        else:  # a static mask's transmission already includes the hole shapes
+            mask = pupil_mask.calc_transmission()
+            amp = np.ones_like(mask)
         abb = pupil_mask.calc_aberrations()
         # mask, amp, abb = pupil_mask.calculate(optics.wf_npixels, optics.diameter)
         amp_in = np.where(mask < 1.0, np.nan, mask * amp)
@@ -334,11 +375,29 @@ def summarise_fit(
             plt.show()
 
 
-def plot(history, exposures=None, key_fn=None, ignore=[], start=0, end=-1, save_path=None):
+def plot(
+    history,
+    exposures=None,
+    key_fn=None,
+    ignore=[],
+    start=0,
+    end=-1,
+    save_path=None,
+    stride=1,
+    full_res_keys=("nn_weights",),
+):
+    """Each fitted parameter's values over the epochs, two parameters per figure.
+
+    `history` is the legacy Trainer's ParamHistory (`result.history`), or an
+    amigo.optimisation FitResult (or its `parameter_history`), as `Trainer.train` returns.
+    `stride` is the legacy Trainer's history_stride: strided params are recorded every
+    `stride` epochs, so their x-axis is scaled to real epochs. `full_res_keys` are
+    recorded every epoch regardless (see Trainer.history_full_res_keys)."""
 
     if save_path is not None:
         os.makedirs(save_path, exist_ok=True)
 
+    history = _history(history)
     params = list(history.params.keys())
     params_in = [param for param in params if param not in ignore]
 
@@ -349,7 +408,16 @@ def plot(history, exposures=None, key_fn=None, ignore=[], start=0, end=-1, save_
 
         param = params_in[i]
         leaf = history.params[param]
-        _plot_ax(leaf, ax, param, exposures, key_fn, start=start, end=end)
+        _plot_ax(
+            leaf,
+            ax,
+            param,
+            exposures,
+            key_fn,
+            start=start,
+            end=end,
+            x_scale=1 if param in full_res_keys else stride,
+        )
 
         ax = plt.subplot(1, 2, 2)
         if i + 1 == len(params_in):
@@ -362,7 +430,16 @@ def plot(history, exposures=None, key_fn=None, ignore=[], start=0, end=-1, save_
 
         param = params_in[i + 1]
         leaf = history.params[param]
-        _plot_ax(leaf, ax, param, exposures, key_fn, start=start, end=end)
+        _plot_ax(
+            leaf,
+            ax,
+            param,
+            exposures,
+            key_fn,
+            start=start,
+            end=end,
+            x_scale=1 if param in full_res_keys else stride,
+        )
 
         plt.tight_layout()
         if save_path is not None:
@@ -370,6 +447,27 @@ def plot(history, exposures=None, key_fn=None, ignore=[], start=0, end=-1, save_
             plt.close()
         else:
             plt.show()
+
+
+def _history(history):
+    """A history with `.params` as {parameter: {key: [value per epoch]}}, as plot draws it.
+
+    The legacy Trainer's ParamHistory already has that shape. A FitResult's
+    `parameter_history` is flat, {"positions.<key>": values stacked over epochs}, so it is
+    split at the last "." into the parameter (e.g. "opds.ptt_coeffs") and its key.
+    """
+    if hasattr(history, "parameter_history"):  # a FitResult
+        history = history.parameter_history
+    elif hasattr(history, "params"):  # the legacy ParamHistory
+        return history
+    params = {}
+    for path, values in history.items():
+        if "." in path:
+            name, key = path.rsplit(".", 1)
+            params.setdefault(name, {})[key] = list(values)
+        else:
+            params[path] = list(values)
+    return SimpleNamespace(params=params)
 
 
 def _format_leaf(leaf, per_exp=False, keys=None):
@@ -404,7 +502,7 @@ def _get_styles(n):
     return color_list, linestyle_list
 
 
-def _plot_ax(leaf, ax, param, exposures=None, key_fn=lambda x: x.key, start=0, end=-1):
+def _plot_ax(leaf, ax, param, exposures=None, key_fn=lambda x: x.key, start=0, end=-1, x_scale=1):
 
     if exposures is not None:
         keys = [exp.key for exp in exposures]
@@ -423,20 +521,20 @@ def _plot_ax(leaf, ax, param, exposures=None, key_fn=lambda x: x.key, start=0, e
 
         for val, c, ls, label in zip(values, colors, linestyles, labels):
             kwargs = {"c": c, "ls": ls}
-            _plot_param(ax, val, param, start=start, end=end, **kwargs)
+            _plot_param(ax, val, param, start=start, end=end, x_scale=x_scale, **kwargs)
             ax.plot([], label=label, **kwargs)
 
         # plt.legend()
 
     else:
         arr = _format_leaf(leaf)
-        _plot_param(ax, arr, param, start=start, end=end)
+        _plot_param(ax, arr, param, start=start, end=end, x_scale=x_scale)
 
 
-def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
+def _plot_param(ax, arr, param, start=0, end=-1, x_scale=1, **kwargs):
     """This is the ugly gross function that is necessary"""
     arr = arr[start:end]
-    epochs = np.arange(len(arr))
+    epochs = x_scale * np.arange(len(arr))
     ax.set(xlabel="Epochs", title=param)
 
     match param:
@@ -445,34 +543,34 @@ def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
             # rs = np.hypot(norm_pos[:, 0], norm_pos[:, 1])
             # ax.plot(epochs, rs, **kwargs)
             ax.plot(epochs, norm_pos, **kwargs)
-            ax.set(ylabel="$\Delta$ Position (arcsec)")
+            ax.set(ylabel=r"$\Delta$ Position (arcsec)")
 
         case "fluxes":
             norm_flux = arr - arr[0]
             # norm_flux = 100 * (1 - arr / arr[0])
             ax.plot(epochs, norm_flux, **kwargs)
-            ax.set(ylabel="$\Delta$ Flux (log)")
+            ax.set(ylabel=r"$\Delta$ Flux (log)")
 
-        case "aberrations":
+        case "aberrations" | "ptt_coeffs":
             norm_ab = arr - arr[0]
             ax.plot(epochs, norm_ab, alpha=0.4, **kwargs)
-            ax.set(ylabel="$\Delta$ Aberrations (nm)")
+            ax.set(ylabel=r"$\Delta$ Aberrations (nm)")
 
         case "one_on_fs":
             norm_oneonf = arr - arr[0]
             ax.plot(epochs, norm_oneonf, alpha=0.25, **kwargs)
-            ax.set(ylabel="$\Delta$ one_on_fs")
+            ax.set(ylabel=r"$\Delta$ one_on_fs")
 
         case "SRF":
             srf = arr - arr[0]
             ax.plot(epochs, srf, **kwargs)
-            ax.set(ylabel="$\Delta$ SRF")
+            ax.set(ylabel=r"$\Delta$ SRF")
 
         case "holes":
             arr *= 1e3
             norm_holes = arr - arr[0]
             ax.plot(epochs, norm_holes, **kwargs)
-            ax.set(ylabel="$\Delta$ Pupil Mask Holes (mm)")
+            ax.set(ylabel=r"$\Delta$ Pupil Mask Holes (mm)")
 
         case "f2f":
             arr *= 1e2
@@ -482,7 +580,7 @@ def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
         case "biases":
             norm_bias = arr - arr[0]
             ax.plot(epochs, norm_bias, alpha=0.25, **kwargs)
-            ax.set(ylabel="$\Delta$ Bias")
+            ax.set(ylabel=r"$\Delta$ Bias")
 
         case "rotation":
             # arr = dlu.rad2deg(arr)
@@ -502,21 +600,23 @@ def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
             norm_arr = arr - arr[0]
             norm_arr *= 1e2
             ax.plot(epochs, norm_arr, **kwargs)
-            ax.set(ylabel="$\Delta$ translation (cm)")
+            ax.set(ylabel=r"$\Delta$ translation (cm)")
 
         case "holes":
             norm_arr = arr - arr[0]
             norm_arr *= 1e2
             ax.plot(epochs, norm_arr, **kwargs)
-            ax.set(ylabel="$\Delta$ Hole position (cm)")
+            ax.set(ylabel=r"$\Delta$ Hole position (cm)")
 
         case "dark_current":
-            ax.plot(epochs, arr, **kwargs)
-            ax.set(ylabel="Dark Current")
+            norm_arr = arr - arr[0]
+            ax.plot(epochs, norm_arr, **kwargs)
+            ax.set(ylabel=r"$\Delta$ Dark Current")
 
         case "defocus":
-            ax.plot(epochs, arr, **kwargs)
-            ax.set(ylabel="Defocus")
+            norm_arr = arr - arr[0]
+            ax.plot(epochs, norm_arr, **kwargs)
+            ax.set(ylabel=r"$\Delta$ Defocus")
 
         case "jitter.r":
             ax.plot(epochs, 1e3 * arr, **kwargs)
@@ -525,12 +625,12 @@ def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
         case "amplitudes":
             norm_amplitudes = arr - arr[0]
             ax.plot(epochs, norm_amplitudes, **kwargs)
-            ax.set(ylabel="$\Delta$ Visibility Amplitude")
+            ax.set(ylabel=r"$\Delta$ Visibility Amplitude")
 
         case "phases":
             norm_phases = dlu.rad2deg(arr - arr[0])
             ax.plot(epochs, norm_phases, **kwargs)
-            ax.set(ylabel="$\Delta$ Visibility Phase (deg)")
+            ax.set(ylabel=r"$\Delta$ Visibility Phase (deg)")
 
         case "separations":
             ax.plot(epochs, arr, **kwargs)
@@ -547,12 +647,12 @@ def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
         case "EDM.conv.values":
             norm_weights = arr - arr[0]
             ax.plot(epochs, norm_weights, **kwargs)
-            ax.set(ylabel="$\Delta$ Convolutional Values")
+            ax.set(ylabel=r"$\Delta$ Convolutional Values")
 
         case "EDM.amplitude":
             norm_weights = arr - arr[0]
             ax.plot(epochs, norm_weights, **kwargs)
-            ax.set(ylabel="$\Delta$ Convolutional Output Amplitude")
+            ax.set(ylabel=r"$\Delta$ Convolutional Output Amplitude")
 
         case "log_dist":
 
@@ -572,4 +672,4 @@ def _plot_param(ax, arr, param, start=0, end=-1, **kwargs):
         case _:
             # print(f"No formatting function for {param}")
             ax.plot(epochs, arr - arr[0], **kwargs)
-            ax.set(ylabel="$\Delta$ values")
+            ax.set(ylabel=r"$\Delta$ values")

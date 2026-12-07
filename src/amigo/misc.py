@@ -1,5 +1,7 @@
-import jax.numpy as np
-import jax.scipy as jsp
+import math
+
+import jax
+from jax import numpy as np, scipy as jsp
 import numpy as onp
 from scipy.ndimage import center_of_mass
 from scipy.interpolate import griddata
@@ -9,15 +11,14 @@ from importlib import resources
 import interpax as ipx
 import equinox as eqx
 
-# Import tqdm appropriately. Note we need the # noqa to get ruff to allow this syntax
-from IPython import get_ipython
+badpix = np.load(resources.files(__package__) / "data" / "badpix.npy")
 
-if get_ipython() is not None:
-    # Running in Jupyter Notebook
-    from tqdm.notebook import tqdm  # noqa
+
+# BIG is arbitrarily large number, depends on bit precision
+if jax.config.read("jax_enable_x64"):
+    BIG = np.finfo(np.float64).max / 1e1
 else:
-    # Running in a script or other non-Jupyter environment
-    from tqdm import tqdm  # noqa
+    BIG = np.finfo(np.float32).max / 1e1
 
 
 def calc_laplacian(arr):
@@ -101,6 +102,100 @@ def find_position(psf, pixel_scale=0.065524085, window_size: int = 30):
 
     # Return as (x, y)
     return np.array([x, y])
+
+
+def get_pos(file, box=5, return_centroid=False):
+    """
+    Determine which AMI primary dither position (POS1-POS4) an exposure
+    corresponds to, based on centroiding the source in the image data
+    and matching it to the nearest known POS pixel location.
+
+    (CRPIX1/CRPIX2 don't work for this since they're fixed by APERNAME
+    and don't vary between POS1-4.)
+
+    Parameters
+    ----------
+    file : astropy.io.fits.HDUList
+        An already-opened FITS file, e.g. from fits.open(path).
+    box : int
+        Half-width of the box around the brightest pixel used for
+        the refined centroid.
+
+    Returns
+    -------
+    pos_label : str
+        Closest matching position, e.g. "POS1"
+    dist : float
+        Pixel distance to that position (sanity check - should be small)
+    """
+
+    # Reference pixel locations for each dither position (from your image)
+    POS_COORDS = {
+        "POS1": (46, 40),
+        "POS2": (31, 54),
+        "POS3": (18, 25),
+        "POS4": (59, 24),
+    }
+
+    data = np.array(file["SLOPE"].data)
+    if data.ndim == 3:
+        data = data[-1]  # collapse integrations/frames if needed
+    data = np.where(badpix, 0.0, np.array(data))
+
+    # crude centroid: brightest pixel, refined with a local window
+    flat_idx = np.nanargmax(data)
+    y0, x0 = np.unravel_index(flat_idx, data.shape)
+
+    y_lo, y_hi = max(0, y0 - box), min(data.shape[0], y0 + box + 1)
+    x_lo, x_hi = max(0, x0 - box), min(data.shape[1], x0 + box + 1)
+    sub = data[y_lo:y_hi, x_lo:x_hi]
+
+    ys, xs = np.mgrid[y_lo:y_hi, x_lo:x_hi]
+    total = np.sum(sub)
+    y_c = np.sum(ys * sub) / total
+    x_c = np.sum(xs * sub) / total
+
+    target = np.array([x_c, y_c])
+    labels = list(POS_COORDS.keys())
+    coords = np.array([POS_COORDS[l] for l in labels])
+
+    dists = np.sqrt(np.sum((coords - target) ** 2, axis=1))
+    best_idx = int(np.argmin(dists))
+
+    if return_centroid:
+        return labels[best_idx], target
+    else:
+        return labels[best_idx]
+
+
+def primary_offset(header):
+    """The exposure's primary dither position as a label, e.g. "x-1p0y+1p0", or None.
+
+    XOFFSET and YOFFSET (arcsec, the commanded offset from the aperture's reference point)
+    are each rounded to the nearest 0.5". On tauron's 540 program calslopes (2026-11-26) the
+    primary positions are (0, 0), (-0.915, +0.924), (-1.829, -1.044), (+0.915, -1.121) and
+    (-1.831, +1.127), labelled x+0p0y+0p0, x-1p0y+1p0, x-2p0y-1p0, x+1p0y-1p0 and x-2p0y+1p0,
+    and every sub-pixel dither is within 0.04" of its primary, so it keeps the primary's label.
+    The closest any of them comes to a rounding boundary is -1.829, 0.079" from -1.75. The
+    decimal point is written "p" because the label goes into parameter keys (focus and
+    rotation), and model parameter paths are dot-separated ("defocus.01234_F380M_x+0p0y+0p0").
+
+    Not get_pos: it matches the star's centroid to four pixel positions, and labels both the
+    4-point pattern's (-0.915, +0.924) and the 2-point pattern's (-1.831, +1.127) "POS2",
+    though the two sit at different detector positions (OzSTAR, 2026-11-26: the rotation
+    differs by ~0.012 deg between primary positions). Not PATTTYPE/NUMDTHPT/PATT_NUM either:
+    GO 8330's 10-point pattern is 2 primary x 5 sub-pixel positions, and some 1093 exposures
+    with no pattern (NONE, 1, 1) sit at (-0.915, +0.924).
+
+    None when the header has no XOFFSET or YOFFSET (JWST writes both for every AMI exposure;
+    flats, darks and synthetic files may not), so that keying by position fails loudly
+    instead of putting such an exposure at (0, 0).
+    """
+    if header.get("XOFFSET") is None or header.get("YOFFSET") is None:
+        return None
+    # floor(2v + 1/2) / 2 rounds to the nearest 0.5 (halves up); + 0.0 turns -0.0 into 0.0
+    x, y = (math.floor(2 * float(header[k]) + 0.5) / 2 + 0.0 for k in ("XOFFSET", "YOFFSET"))
+    return f"x{x:+.1f}y{y:+.1f}".replace(".", "p")
 
 
 def full_to_SUB80(full_arr, npix_out=80, fill=0.0):
@@ -237,3 +332,13 @@ def gen_surface(coords, coeffs, pows):
     pow_base = np.multiply(*(coords[:, None, ...] ** pows[..., None, None]))
     surface = np.sum(coeffs[..., None, None] * pow_base[None, ...], axis=1)
     return surface.sum(0)
+
+
+def spectral_weights(throughput, slope=None):
+    """Normalize throughput, optionally applying a linear source spectrum."""
+    weights = throughput
+    if slope is not None:
+        x = np.linspace(-1, 1, len(weights), endpoint=True)
+        weights = weights * (1 + slope * x)
+        weights = np.where(weights < 0, 0.0, weights)
+    return weights / weights.sum()
