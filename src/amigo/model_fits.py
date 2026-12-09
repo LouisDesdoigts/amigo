@@ -548,14 +548,21 @@ class ModelFit(Exposure):
         # Paste badpixels with median
         return np.where(self.badpix, np.median(bias), bias)
 
-    def model_ramp(self, illuminance, model):
+    def exposure_ramp_model(self, model):
+        """The ramp model used for this exposure."""
+        return model.ramp_model
+
+    def model_ramp_split(self, illuminance, model):
+        """(pedestal, increments) of the up-the-ramp charge; see evolve_illuminance_split."""
         bias = self.calc_bias(illuminance, model)
+        ramp_model = self.exposure_ramp_model(model)
+        return ramp_model.evolve_illuminance_split(illuminance.data, bias, self.ngroups)
 
-        # Evolve the illuminance
-        ramp = model.ramp_model.evolve_illuminance(illuminance.data, bias, self.ngroups)
-        return Ramp(ramp, illuminance.pixel_scale)
+    def model_ramp(self, illuminance, model):
+        pedestal, increments = self.model_ramp_split(illuminance, model)
+        return Ramp(pedestal[None] + increments, illuminance.pixel_scale)
 
-    def model_read(self, ramp, model):
+    def read_model(self, model):
         # Update one on fs if we are fitting for it
         if self.fit_one_on_fs:
             model = model.set("read.one_on_fs", model.one_on_fs[self.get_key("one_on_fs")])
@@ -563,9 +570,28 @@ class ModelFit(Exposure):
         # Update bias value
         if self.fit_bias:
             model = model.set("pixel_bias.bias", model.biases[self.get_key("biases")])
+        return model.read
 
+    def model_read(self, ramp, model):
         # Apply the read effects
-        return model.read(ramp, return_psf=True)
+        return self.read_model(model)(ramp, return_psf=True)
+
+    def model_output(self, illuminance, model, return_slopes):
+        """The read ramp, or its group differences if return_slopes.
+
+        Slopes are differenced before the reset pedestal is added (ReadModel.read_slopes), so
+        they keep full precision in float32.
+
+        NOTE: the slopes path does not call model_ramp or model_read. A subclass that
+        overrides either must override model_ramp_split (or exposure_ramp_model) and
+        read_model instead, or its change is skipped when return_slopes=True.
+        """
+        if return_slopes:
+            pedestal, increments = self.model_ramp_split(illuminance, model)
+            slopes = self.read_model(model).read_slopes(pedestal, increments)
+            return Ramp(slopes, illuminance.pixel_scale)
+        ramp = self.model_ramp(illuminance, model)
+        return self.model_read(ramp, model)
 
     def nuke_pixel_grads(self, model):
         FF = lax.stop_gradient(model.FF)
@@ -582,12 +608,7 @@ class ModelFit(Exposure):
         model = self.nuke_dark_grads(model)
         psf = self.model_psf(model)
         illuminance = self.model_illuminance(psf, model)
-        ramp = self.model_ramp(illuminance, model)
-        ramp = self.model_read(ramp, model)
-
-        if return_slopes:
-            return ramp.set("data", np.diff(ramp.data, axis=0))
-        return ramp
+        return self.model_output(illuminance, model, return_slopes)
 
     def __call__(self, model, return_slopes=True):
         return self.simulate(model, return_slopes=return_slopes).data
@@ -757,12 +778,7 @@ class FlatFit(ModelFit):
     def simulate(self, model, return_slopes=False):
         model = self.nuke_dark_grads(model)
         illuminance = self.model_illuminance(model)
-        ramp = self.model_ramp(illuminance, model)
-        ramp = self.model_read(ramp, model)
-
-        if return_slopes:
-            return ramp.set("data", np.diff(ramp.data, axis=0))
-        return ramp
+        return self.model_output(illuminance, model, return_slopes)
 
 
 class DarkFit(ModelFit):
@@ -814,24 +830,14 @@ class DarkFit(ModelFit):
         # Make the object and return
         return dl.PSF(illuminance, dlu.arcsec2rad(pixel_scale))
 
-    def model_ramp(self, illuminance, model):
-        bias = self.calc_bias(illuminance, model)
-
-        # Evolve the illuminance
+    def exposure_ramp_model(self, model):
         # Don't need to bother with modelling charge bleeding here
-        no_bleed = model.ramp_model.set("bleed", False)
-        ramp = no_bleed.evolve_illuminance(illuminance.data, bias, self.ngroups)
-        return Ramp(ramp, illuminance.pixel_scale)
+        return model.ramp_model.set("bleed", False)
 
     def simulate(self, model, return_slopes=False):
         model = self.nuke_pixel_grads(model)
         illuminance = self.model_illuminance(model)
-        ramp = self.model_ramp(illuminance, model)
-        ramp = self.model_read(ramp, model)
-
-        if return_slopes:
-            return ramp.set("data", np.diff(ramp.data, axis=0))
-        return ramp
+        return self.model_output(illuminance, model, return_slopes)
 
 
 class BinaryFit(PointFit):
@@ -952,8 +958,4 @@ class BinaryFit(PointFit):
             model = self.nuke_pixel_grads(model)
         model = self.nuke_dark_grads(model)
         illuminance = self.model_interferogram(model)
-        ramp = self.model_ramp(illuminance, model)
-        ramp = self.model_read(ramp, model)
-        if return_slopes:
-            return ramp.set("data", np.diff(ramp.data, axis=0))
-        return ramp
+        return self.model_output(illuminance, model, return_slopes)

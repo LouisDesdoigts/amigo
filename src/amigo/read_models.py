@@ -53,8 +53,12 @@ class IPC(ReadLayer):
         self.ipc = np.array(ipc, float)
 
     def apply(self, ramp):
-        conv_fn = lambda x: convolve(x, self.ipc, mode="same")
-        return ramp.set("data", vmap(conv_fn)(ramp.data))
+        return ramp.set("data", self.convolve(ramp.data))
+
+    def convolve(self, data):
+        """Convolve each (npix, npix) frame of data with the IPC kernel at full precision."""
+        conv_fn = lambda x: convolve(x, self.ipc, mode="same", precision="highest")
+        return vmap(conv_fn)(data)
 
 
 class PixelNonLinearity(ReadLayer):
@@ -79,6 +83,27 @@ class PixelNonLinearity(ReadLayer):
         # coeffs = np.concatenate([coeffs, np.zeros((1, *data.shape[-2:]))], axis=0)
         counts = np.polyval(coeffs, electrons)
         return ramp.set("data", (counts * 2**16) / self.gain)
+
+    def difference(self, pedestal, increments):
+        """Group differences of apply(), without forming and then cancelling the pedestal.
+
+        The input ramp is pedestal[None] + increments. Writing the response as
+        P(u) = u + sum_k c_k u^k (u = ramp / 2^16), each difference is factored as
+        P(b) - P(a) = (b - a) * (1 + sum_k c_k sum_r b^r a^(k-1-r)),
+        with b - a taken from the pedestal-free increments. Returns (ngroups - 1, npix, npix).
+        """
+        scale = 2**16
+        du = np.diff(increments, axis=0) / scale
+        u = (pedestal[None] + increments) / scale
+        u_lo, u_hi = u[:-1], u[1:]
+
+        # non_linearity[i] multiplies u^(n + 1 - i), with n = len(non_linearity)
+        n = len(self.non_linearity)
+        factor = np.ones_like(du)
+        for i, coeff in enumerate(self.non_linearity):
+            k = n + 1 - i
+            factor += coeff * sum(u_hi**r * u_lo ** (k - 1 - r) for r in range(k))
+        return du * factor * scale / self.gain
 
 
 class Amplifier(ReadLayer):
@@ -134,6 +159,41 @@ class ReadModel(LayeredDetector):
         ]
         # dLux's LayeredDetector only takes layers: leave IPC out when it is off
         super().__init__([(name, layer) for name, layer in layers if layer is not None])
+
+    def read_slopes(self, pedestal, increments):
+        """Group differences of the read ramp, shape (ngroups - 1, npix, npix).
+
+        Equal to np.diff(self(Ramp(pedestal[None] + increments)).data, axis=0), but the reset
+        pedestal is never added to the increments and then cancelled by the difference, which
+        is what costs float32 its precision. Linear layers before the non-linearity act on
+        (pedestal, increments); layers after it act on the differences directly.
+        """
+        slopes = None  # set once the non-linearity has been differenced
+        for layer in self.layers.values():
+            if isinstance(layer, (DarkCurrent, Amplifier)):
+                # Additive and independent of the ramp: evaluate on a zero ramp
+                zero = dl.PSF(np.zeros_like(increments), 1.0)
+                offsets = layer(zero).data
+                if slopes is None:
+                    increments = increments + offsets
+                else:
+                    slopes = slopes + np.diff(offsets, axis=0)
+            elif isinstance(layer, PixelNonLinearity):
+                slopes = layer.difference(pedestal, increments)
+            elif isinstance(layer, IPC):
+                if slopes is None:
+                    pedestal = layer.convolve(pedestal[None])[0]
+                    increments = layer.convolve(increments)
+                else:
+                    slopes = layer.convolve(slopes)
+            else:
+                raise TypeError(
+                    f"read_slopes does not know how to difference {type(layer).__name__}; "
+                    "use np.diff(read_model(ramp).data, axis=0)"
+                )
+        if slopes is None:
+            slopes = np.diff(increments, axis=0)
+        return slopes
 
 
 # def gen_fourier_signal(single_ramp, coeffs, period=1024):
