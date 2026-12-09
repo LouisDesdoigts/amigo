@@ -104,7 +104,9 @@ def _cholesky(data, covariance):
     # Accept roundoff asymmetry, but do not repair an invalid covariance.
     transpose = covariance.swapaxes(-1, -2)
     scale = np.maximum(np.max(np.abs(covariance)), np.finfo(covariance.dtype).tiny)
-    if np.max(np.abs(covariance - transpose)) > 2e-10 * scale:
+    # 2e-10 in float64; float32 covariances need a few ulps of their own precision.
+    tolerance = np.maximum(2e-10, 16 * np.finfo(covariance.dtype).eps)
+    if np.max(np.abs(covariance - transpose)) > tolerance * scale:
         raise ValueError("Covariance is not symmetric")
 
     lower = np.linalg.cholesky(0.5 * (covariance + transpose))
@@ -197,6 +199,9 @@ def _transform(metric, layout, scaling, factor, rank_rtol):
     # Let Zodiax handle equilibration and decomposition of the full block.
     if values.ndim != 2:
         raise ValueError("Full scaling requires a full information matrix")
+
+    # Eigenvalues below ~100 ulps of the largest are roundoff in this precision.
+    rank_rtol = max(rank_rtol, 100 * float(np.finfo(values.dtype).eps))
 
     projection = zdx.Fisher(values, layout).projection(
         method="eigh", rtol=rank_rtol, equilibrate=True
