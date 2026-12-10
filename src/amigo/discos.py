@@ -185,7 +185,7 @@ def image_null(
         keep = psf > 1e-14 * psf.max()
         visibility = visibility[keep] / np.sqrt(psf[keep, None])
         response = response[keep] / np.sqrt(psf[keep, None])
-    coefficients = np.linalg.lstsq(visibility, response, rcond=_RANK_RTOL)[0]
+    coefficients = np.linalg.lstsq(visibility, response, rcond=_rank_rtol(visibility))[0]
     _, info = null_space(coefficients)
     scale = info["column_scale"]
     info["leakage"] = kernel @ (coefficients / np.where(scale > 0, scale, 1))
@@ -196,6 +196,11 @@ def image_null(
 # Null modes
 
 _RANK_RTOL = 1e-12
+
+
+def _rank_rtol(array):
+    """Relative rank tolerance: 1e-12 in float64, ~100 ulps in lower precision."""
+    return max(_RANK_RTOL, 100 * float(np.finfo(np.asarray(array).dtype).eps))
 
 
 def _response_matrix(response):
@@ -221,7 +226,7 @@ def null_space(null_jac):
     norms = np.linalg.norm(scaled, axis=0)
     scaled = scaled / np.where(norms > 0, norms, 1)
     left, singular, _ = np.linalg.svd(scaled, full_matrices=True)
-    rank = int(np.sum(singular > _RANK_RTOL * singular.max(initial=0)))
+    rank = int(np.sum(singular > _rank_rtol(scaled) * singular.max(initial=0)))
     kernel = left[:, rank:].T
     return kernel, dict(
         response=response,
@@ -285,7 +290,8 @@ def image_kernel(
 
     # Express the two response spans in orthonormal image coordinates.
     q_visibility, singular, right = np.linalg.svd(visibility, full_matrices=False)
-    if not bool(np.all(singular > _RANK_RTOL * singular[0])):
+    rtol = _rank_rtol(visibility)
+    if not bool(np.all(singular > rtol * singular[0])):
         raise ValueError("visibility response is rank deficient")
     model_whitener = singular[:, None] * right
     if null.shape[1] == 0:
@@ -296,7 +302,7 @@ def image_kernel(
     norms = np.linalg.norm(scaled, axis=0)
     scaled = scaled / np.where(norms > 0, norms, 1)
     q_null, null_singular, _ = np.linalg.svd(scaled, full_matrices=False)
-    null_rank = int(np.sum(null_singular > _RANK_RTOL * null_singular.max(initial=0)))
+    null_rank = int(np.sum(null_singular > rtol * null_singular.max(initial=0)))
     q_null = q_null[:, :null_rank]
     if null_rank == 0:
         return model_whitener
@@ -306,7 +312,7 @@ def image_kernel(
     left, correlations, _ = np.linalg.svd(overlap, full_matrices=True)
     # Canonical correlations are dimensionless and bounded by one; an absolute
     # tolerance also handles spans whose entire overlap is roundoff.
-    rank = int(np.sum(correlations > _RANK_RTOL))
+    rank = int(np.sum(correlations > rtol))
     return left[:, rank:].T @ model_whitener
 
 
