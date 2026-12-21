@@ -30,13 +30,16 @@ class Residuals(zdx.Base):
     exposures: tuple
     data: tuple
     cholesky: tuple
+    columns: tuple
     size: int = eqx.field(static=True)
     logdet: Array
 
-    def __init__(self, exposures, data, cholesky, size, logdet):
+    def __init__(self, exposures, data, cholesky, size, logdet, columns=None):
         self.exposures = tuple(exposures)
         self.data = tuple(data)
         self.cholesky = tuple(cholesky)
+        # per exposure: None, or the factors of its free column terms (column_terms)
+        self.columns = tuple(columns) if columns is not None else (None,) * len(self.exposures)
         self.size = int(size)
         self.logdet = np.asarray(logdet, float)
 
@@ -47,7 +50,7 @@ class Residuals(zdx.Base):
         if not exposures:
             raise ValueError("Select at least one exposure")
 
-        data, factors = [], []
+        data, factors, columns = [], [], []
         size, logdet = 0, np.asarray(0.0)
 
         for exp in exposures:
@@ -57,18 +60,17 @@ class Residuals(zdx.Base):
 
             data.append(values)
             factors.append(lower)
+            columns.append(column_terms(exp, lower))
             size += values.size
             logdet += 2 * np.log(np.diagonal(lower, axis1=-2, axis2=-1)).sum()
 
-        return cls(exposures, data, factors, size, logdet)
+        return cls(exposures, data, factors, size, logdet, columns)
 
     def parts(self, model):
         """Yield whitened residuals in pixel/group order, one exposure at a time."""
-        solve = vmap(lambda lower, value: solve_triangular(lower, value, lower=True))
-
-        for exp, data, lower in zip(self.exposures, self.data, self.cholesky):
+        for exp, data, lower, terms in zip(self.exposures, self.data, self.cholesky, self.columns):
             prediction = exp.to_vec(exp(model))
-            yield solve(lower, prediction - data).reshape(-1)
+            yield whiten(prediction - data, lower, terms).reshape(-1)
 
     def __call__(self, model):
         """Return unscaled residuals for statistical information calculations."""
@@ -116,6 +118,117 @@ def _cholesky(data, covariance):
     return lower
 
 
+_solve_lower = vmap(lambda lower, value: solve_triangular(lower, value, lower=True))
+_solve_upper = vmap(lambda lower, value: solve_triangular(lower.T, value, lower=False))
+
+
+def column_terms(exp, lower):
+    """Factors for an exposure's free column terms, or None when it has none (exp.column_noise).
+
+    SUB80's read noise is correlated along the read order, up each column and then the next: per
+    group pair, pixels of one column share about a third of their read-noise variance, and
+    neighbouring columns less. A likelihood with independent pixels then takes patterns that are
+    smooth along columns (uniform levels, wings: the very short baselines) to be several times
+    more precise than they are. With column_noise="offset" every group pair has a free offset per
+    detector column; with "slope" also a free slope along the column (what fit_one_on_fs fits as
+    parameters). They are linear, so they are solved for in closed form inside the residual
+    (whiten), with each pixel's own covariance as weights, and never reach the optimiser. The
+    residual is then the projection of the whitened residual off those terms, so J'J from it is
+    the information with them marginalised under flat priors.
+
+    Returned: each pixel's column index, the terms' values per pixel (pixels, terms), and the
+    Cholesky factor of each column's normal matrix (columns, terms * pairs, terms * pairs).
+    """
+    kind = getattr(exp, "column_noise", None)
+    if kind is None:
+        return None
+    if kind not in ("offset", "slope", "gaussian"):
+        raise ValueError(f"column_noise must be None, 'offset', 'slope' or 'gaussian', got {kind!r}")
+    rows, cols = (np.asarray(index) for index in exp.support)
+    present, index = np.unique(cols, return_inverse=True)
+    basis = np.ones((len(rows), 1))
+    if kind == "slope":
+        basis = np.concatenate([basis, ((rows - 39.5) / 40.0)[:, None]], axis=1)
+
+    # each column's normal matrix: sum over its pixels of (basis basis') kron (pixel precision)
+    pairs = lower.shape[-1]
+    inverse = _solve_lower(lower, np.broadcast_to(np.eye(pairs), lower.shape))
+    precision = np.einsum("pka,pkb->pab", inverse, inverse)
+    outer = np.einsum("pn,pm,pab->pnamb", basis, basis, precision)
+    normal = jax.ops.segment_sum(outer, index, num_segments=len(present))
+    size = basis.shape[1] * pairs
+    if kind == "gaussian":
+        return (index, basis) + _gaussian_factors(exp, present, normal.reshape(len(present), size, size))
+    factor = np.linalg.cholesky(normal.reshape(len(present), size, size))
+    if not bool(np.all(np.isfinite(factor))):
+        raise ValueError("A detector column has too few fitted pixels for its free terms")
+    return index, basis, factor
+
+
+def _toeplitz_pd(lags, n):
+    """The (n, n) covariance with lags[|a - b|], negative eigenvalues (estimation noise) raised to a floor."""
+    if len(lags) < n:
+        raise ValueError(f"column_prior has {len(lags)} lags; this exposure needs {n}")
+    lag = np.abs(np.arange(n)[:, None] - np.arange(n)[None])
+    w, v = np.linalg.eigh(np.asarray(lags, float)[lag])
+    return (v * np.maximum(w, 1e-3 * w.max())) @ v.T
+
+
+def _gaussian_factors(exp, present, normal):
+    """column_noise="gaussian": Cholesky factors of the offsets' prior covariance Ca and of K = A + Ca^-1.
+
+    The offsets a[j, k] (column j, pair k) are the frame's common offset f[k] plus the column's own g[j, k]:
+    Ca = (1 1' kron Rf + Cg kron Pg) / nints, with Rf the frame offset's covariance between pairs, Cg the
+    columns' covariance and Pg their correlation between pairs (exp.column_prior, per integration). A is the
+    block-diagonal normal matrix of the offsets (one block per column). Ordered column-major, pair fastest.
+    """
+    frame, column, between = exp.column_prior
+    n, pairs = len(present), normal.shape[-1]
+    rf = _toeplitz_pd(frame, pairs)
+    pg = _toeplitz_pd(np.asarray(column) / column[0], pairs)
+    cg = np.asarray(between, float)[np.ix_(present, present)]
+    prior = (np.kron(np.ones((n, n)), rf) + np.kron(cg, pg)) / float(exp.nints)
+    prior_lower = np.linalg.cholesky(prior)
+    eye = np.eye(n * pairs)
+    prior_inverse = solve_triangular(
+        prior_lower.T, solve_triangular(prior_lower, eye, lower=True), lower=False
+    )
+    blocks = np.einsum("ij,iab->iajb", np.eye(n), normal).reshape(n * pairs, n * pairs)
+    lower = np.linalg.cholesky(blocks + 0.5 * (prior_inverse + prior_inverse.T))
+    if not (bool(np.all(np.isfinite(prior_lower))) and bool(np.all(np.isfinite(lower)))):
+        raise ValueError("column_prior: the offsets' prior covariance is not positive definite")
+    return lower, prior_lower
+
+
+def whiten(residual, lower, terms=None):
+    """Whitened residuals (pixels, pairs) of raw ones, with the exposure's column terms removed
+    (with a Gaussian prior on them: one flat vector, the pixels' part then the prior's).
+
+    Without terms: L^-1 r per pixel. With them: L^-1 (r - B a), a the generalised least-squares
+    fit of the column terms B to r (see column_terms).
+    """
+    if terms is None:
+        return _solve_lower(lower, residual)
+    if len(terms) == 4:  # Gaussian prior on the offsets: see _gaussian_factors
+        index, basis, factor, prior_lower = terms
+        weighted = _solve_upper(lower, _solve_lower(lower, residual))
+        rhs = jax.ops.segment_sum(weighted, index, num_segments=prior_lower.shape[0] // residual.shape[1])
+        fitted = solve_triangular(
+            factor.T, solve_triangular(factor, rhs.reshape(-1), lower=True), lower=False
+        )
+        # |L^-1 (r - B a)|^2 + a' Ca^-1 a at the minimising a is r' (C + B Ca B')^-1 r, the likelihood with
+        # the offsets marginalised; both parts are linear in r, so J'J of this vector is its information
+        pixels = _solve_lower(lower, residual - fitted.reshape(rhs.shape)[index])
+        return np.concatenate([pixels.reshape(-1), solve_triangular(prior_lower, fitted, lower=True)])
+    index, basis, factor = terms
+    weighted = _solve_upper(lower, _solve_lower(lower, residual))  # precision @ r, per pixel
+    rhs = jax.ops.segment_sum(basis[:, :, None] * weighted[:, None, :], index, num_segments=len(factor))
+    shape = rhs.shape
+    solve = vmap(lambda L, b: solve_triangular(L.T, solve_triangular(L, b, lower=True), lower=False))
+    fitted = solve(factor, rhs.reshape(shape[0], -1)).reshape(shape)  # (columns, terms, pairs)
+    return _solve_lower(lower, residual - np.einsum("pn,pnk->pk", basis, fitted[index]))
+
+
 # Reference information and parameter normalization
 
 
@@ -134,20 +247,22 @@ def fisher_info(residuals, model, paths, *, nbatches=None, checkpoint=False):
     # Evaluate each exposure separately without storing a full residual Jacobian.
     matrix = np.zeros((layout.size, layout.size), dtype=origin.dtype)
 
-    for exp, data, lower in zip(residuals.exposures, residuals.data, residuals.cholesky):
-        matrix += _exposure_information(model, layout, exp, data, lower, nbatches, checkpoint)
+    for exp, data, lower, terms in zip(
+        residuals.exposures, residuals.data, residuals.cholesky, residuals.columns
+    ):
+        matrix += _exposure_information(model, layout, exp, data, lower, terms, nbatches, checkpoint)
 
     return zdx.Fisher(matrix, layout)
 
 
 @eqx.filter_jit
-def _exposure_information(model, layout, exp, data, lower, nbatches, checkpoint):
+def _exposure_information(model, layout, exp, data, lower, terms, nbatches, checkpoint):
     # Keep each exposure in its own compiled call and pass its arrays explicitly.
     def inject(values):
         leaves = layout.unflatten(values)
         return model.set(list(layout.paths), [leaves[p] for p in layout.paths])
 
-    part = Residuals((exp,), (data,), (lower,), data.size, 0.0)
+    part = Residuals((exp,), (data,), (lower,), data.size, 0.0, (terms,))
     result = zdx.gauss_newton(
         lambda x: part(inject(x)), layout.flatten(model), nbatches=nbatches, checkpoint=checkpoint
     )

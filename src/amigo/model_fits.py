@@ -285,6 +285,8 @@ class ModelFit(Exposure):
     fit_bias: bool = eqx.field(static=True)
     validator: bool = eqx.field(static=True)
     covariance: str = eqx.field(static=True)
+    column_noise: str | None = eqx.field(static=True)
+    column_prior: tuple | None
 
     def __init__(
         self,
@@ -294,6 +296,8 @@ class ModelFit(Exposure):
         fit_bias=False,
         validator=False,
         covariance="full",
+        column_noise=None,
+        column_prior=None,
         use_cov=None,
         only_diag=None,
         **kwargs,
@@ -304,10 +308,31 @@ class ModelFit(Exposure):
         with the read-noise correlation of neighbouring slopes (see
         tridiagonal_covariance), and "diagonal" treats every slope as independent.
         use_cov and only_diag are deprecated aliases for it.
+
+        column_noise is for the read noise pixels share along the read order: "offset"
+        gives every group pair a free offset per detector column, "slope" also a free
+        slope along the column, both solved in closed form inside the residual
+        (optimisation.column_terms); None takes pixels as independent. "gaussian" is
+        "offset" with a Gaussian prior on the offsets instead of a flat one: column_prior
+        = (frame, column, between), the measured read-noise process per integration
+        (DN^2): frame[l] the covariance of the frame-common offset between pairs l apart,
+        column[l] that of a column's offset about the frame's (only its shape is used),
+        between[i, j] the covariance of columns i and j's offsets about the frame's (80, 80). A uniform level or any
+        pattern constant along columns is then only as free as the noise makes it.
         """
         covariance = _covariance_option(covariance, use_cov, only_diag)
         if covariance not in COVARIANCES:
             raise ValueError(f"covariance must be one of {COVARIANCES}, got {covariance!r}")
+        if column_noise not in (None, "offset", "slope", "gaussian"):
+            raise ValueError(
+                f"column_noise must be None, 'offset', 'slope' or 'gaussian', got {column_noise!r}"
+            )
+        if (column_noise == "gaussian") != (column_prior is not None):
+            raise ValueError("column_prior goes with column_noise='gaussian', and only with it")
+        self.column_noise = column_noise
+        self.column_prior = (
+            None if column_prior is None else tuple(np.asarray(x, float) for x in column_prior)
+        )
         self.fit_one_on_fs = fit_one_on_fs
         self.fit_reflectivity = fit_reflectivity
         self.fit_bias = fit_bias
