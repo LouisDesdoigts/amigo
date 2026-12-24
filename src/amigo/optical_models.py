@@ -123,7 +123,7 @@ def reduce_basis(basis, coords, holes, size=180):
     # arr_coords = arr_coords + (npixels / 2)
 
     # Get the holes positions in units of pixels
-    holes_pix = np.rint((holes / pixel_scale) + cen_pix).astype(int)
+    holes_pix = nearest_pixel((holes / pixel_scale) + cen_pix)
 
     # Get the corners of the hole cut outs
     hole_corners = holes_pix - size // 2
@@ -325,6 +325,17 @@ class StaticApertureMask(BaseApertureMask, dl.TransmissiveLayer):
         return wavefront
 
 
+def nearest_pixel(position):
+    """Index of the pixel nearest each position, with halves and near-halves rounding up.
+
+    Two of the default holes lie on a half-pixel tie to within 1e-6 pixel. float64 puts them just
+    above it, but float32 puts them exactly on it, where rint rounds to the even neighbour. That
+    moves two pupil windows by a pixel while the saved phase maps do not move. The 1e-3 pixel
+    margin is larger than float32 round-off here, so both precisions round up.
+    """
+    return np.floor(position + 0.5 + 1e-3).astype(int)
+
+
 def calc_corners(holes, npixels, diameter, size):
     # Shift the coordinates to be centred at the corner (ie array indexed)
     cen_pix = npixels / 2
@@ -333,7 +344,7 @@ def calc_corners(holes, npixels, diameter, size):
 
     # Get the corners of the hole cut outs
     pixel_scale = diameter / npixels
-    holes_pix = np.rint((holes / pixel_scale) + cen_pix).astype(int)
+    holes_pix = nearest_pixel((holes / pixel_scale) + cen_pix)
     corners = holes_pix - size // 2
     return corners
 
