@@ -195,6 +195,10 @@ def select_visibility_modes(jtj, knot_modes, *, n_modes=None, retained_trace=0.9
     # Symmetrize roundoff, then order modes by image response.
     eigenvalues, vectors = np.linalg.eigh((jtj + jtj.T) / 2)
     eigenvalues, rows = eigenvalues[::-1], vectors[:, ::-1].T
+    # Below float64, eigenvalues within ~100 ulps of zero are roundoff and may be negative.
+    if eigenvalues.dtype != np.float64:
+        floor = 100 * np.finfo(eigenvalues.dtype).eps * eigenvalues[0]
+        eigenvalues = np.where(eigenvalues > floor, eigenvalues, 0)
     positive = np.maximum(eigenvalues, 0)
     if not bool(positive.sum() > 0):
         raise ValueError("optical model has no visibility response")

@@ -9,7 +9,7 @@ import dLux as dl
 import dLux.utils as dlu
 from jax import vmap
 from jax.lax import dynamic_slice as dyn_slice, scan
-from .optical_models import gen_powers, distort_coords
+from .optical_models import gen_powers
 from .core_models import NNWrapper
 from .misc import interp_ramp
 
@@ -68,21 +68,6 @@ class PixelSensitivity(zdx.Base):
             return broadcast_subpixel(self.FF, np.ones((3, 3)))
 
 
-def to_edges(box):
-    # Format: [center_x, center_y, length]
-    return np.array(
-        [
-            [box[0] - box[-1] / 2, box[0] + box[-1] / 2],  # x: [left, right]
-            [box[1] - box[-1] / 2, box[1] + box[-1] / 2],  # y: [bottom, top]
-        ]
-    )
-
-
-def calc_overlap(small, large):
-    # Edges format: [left, right] or [bottom, top]
-    return np.maximum(0.0, np.minimum(small[1], large[1]) - np.maximum(small[0], large[0]))
-
-
 # def overlap_fraction(large_box, small_box):
 #     # Compute the edges of the small and large squares.
 #     small_edges = to_edges(small_box)
@@ -105,29 +90,6 @@ def calc_overlap(small, large):
 
 # def array_to_kernels(full_res_array, npix, n):
 #     return full_res_array.reshape(npix, n, npix, n).transpose(0, 2, 1, 3)
-
-
-def fill_array(outer, inner):
-    n = (len(outer) - len(inner)) // 2
-    return outer.at[n:-n, n:-n].set(inner)
-
-
-def overlap_fn(cen, size=1 / 3):
-    large_box = np.array([0.0, 0.0, 1.0])
-    small_box = np.array([cen[0], cen[1], size])
-
-    # Compute the edges of the small and large squares.
-    small_edges = to_edges(small_box)
-    large_edges = to_edges(large_box)
-
-    # Compute the overlapping length in the x and y directions.
-    overlap_x = calc_overlap(small_edges[0], large_edges[0])
-    overlap_y = calc_overlap(small_edges[1], large_edges[1])
-
-    # Calculate the overlapping area and return the fraction relative to the small square's area.
-    overlap_area = overlap_x * overlap_y
-    small_area = small_box[-1] ** 2
-    return overlap_area / small_area
 
 
 # def calc_kernels(coords):
@@ -362,36 +324,49 @@ def kernels_to_array(kernels):
     return permuted.reshape(npix * k_size, npix * k_size)
 
 
-def calc_kernels(coords):
-    # coords shape: (2, k_size, k_size, npix, npix)
-    shape = coords.shape
-    oversample, npix = shape[1], shape[-1]
-    full_coords = vmap(kernels_to_array)(coords)
+def overlap_1d(m, delta):
+    """Overlap of the unit subpixel [m - 1/2 + delta, m + 1/2 + delta] with the pixel [-3/2, 3/2].
 
-    # Create an empty coordinates array to pad
-    empty_coords = np.tile(dlu.pixel_coords(3, 1), (npix + 2, npix + 2))
-    padded = vmap(fill_array)(empty_coords, full_coords)
+    Both are in subpixel units (three subpixels per pixel). The constants m + 2 and 2 - m are
+    exact integers, so ``delta`` is never added to a rounded 1/3: a zero shift gives an exact
+    overlap of 1 (or 0), in float32 as well as float64.
 
-    # Define the convolution function
-    k_size = 3  # Hard set the kernel size for now
-    n = k_size * oversample  # (9, 9)
+    This is clip(min((m + 2) + delta, (2 - m) - delta), 0, 1), written so that its derivative
+    stays exact for shifts below float32 resolution: a side within one subpixel of full
+    overlap is evaluated as 1 - (its deficit), with the deficit taken from an exact integer,
+    and the nearer side is picked with ``where`` rather than ``min`` (no tie-splitting).
+    """
 
-    # TODO: Cache this guy?
-    rel_cen = dlu.pixel_coords(3, 3)
+    def side(c, s):
+        # clip(c + s, 0, 1) for integer c
+        return np.where(c >= 1, 1.0 - np.clip((1.0 - c) - s, 0.0, 1.0), np.clip(c + s, 0.0, 1.0))
+
+    return np.where(delta <= -m, side(m + 2.0, delta), side(2.0 - m, -delta))
+
+
+def calc_kernels(deltas):
+    """Charge-migration kernels from subpixel boundary shifts.
+
+    ``deltas`` has shape (2, 3, 3, npix, npix): the (x, y) shift of each of the 3x3 subpixels of
+    each pixel, in subpixel units (three times the shift in pixels). Returns kernels of shape
+    (9, 9, npix, npix): the fraction of each subpixel in the 3x3 pixel neighbourhood that lands
+    in the central pixel. Pixels outside the array are unshifted.
+    """
+    npix = deltas.shape[-1]
+    full_deltas = vmap(kernels_to_array)(deltas)  # (2, 3 * npix, 3 * npix)
+    padded = np.pad(full_deltas, ((0, 0), (3, 3), (3, 3)))
+
+    # Subpixel index of each window entry relative to the central subpixel of the central pixel
+    m = np.arange(-4, 5, dtype=deltas.dtype)
+    mx, my = np.meshgrid(m, m)
 
     def kern_fn(i, j):
-        coords_window = dyn_slice(padded, (0, i, j), (2, n, n))
-        coords_kerns = vmap(array_to_kernels, (0, None, None))(coords_window, 3, k_size)
-        box_coord_kerns = coords_kerns + rel_cen[:, None, None, ...]
-        box_coords = vmap(kernels_to_array)(box_coord_kerns)
-        box_coords_vec = box_coords.reshape(2, -1).T
-        fractions = vmap(overlap_fn)(box_coords_vec).reshape(n, n)
-        return fractions
+        window = dyn_slice(padded, (0, i, j), (2, 9, 9))
+        return overlap_1d(mx, window[0]) * overlap_1d(my, window[1])
 
-    # Apply the convolution
-    indices = k_size * np.indices((npix, npix)).reshape(2, -1)
+    indices = 3 * np.indices((npix, npix)).reshape(2, -1)
     kernels_vec = vmap(kern_fn, out_axes=-1)(*indices)
-    return kernels_vec.reshape(n, n, npix, npix)
+    return kernels_vec.reshape(9, 9, npix, npix)
 
 
 class PolyKernelModel(zdx.Base):
@@ -452,24 +427,38 @@ class PolyKernelModel(zdx.Base):
             return getattr(self.bleed_encoder, key)
         raise AttributeError(f"KernelModel has no attribute {key}")
 
-    def predict_coords(self, charge):
-        """Predicts the distorted coordinates."""
-        # Predict the distortion coefficients
-        spatial_features = self.spatial_encoder(charge)
-        coeffs = self.bleed_encoder(spatial_features)
-        coeffs_vec = coeffs.reshape(len(coeffs), -1)  # (n_coeffs, 6400)
+    def predict_deltas(self, charge):
+        """Predict the subpixel shifts, in subpixel units, shape (2, 3, 3, *charge.shape).
 
-        # Calculate the distorted coordinates
-        distort_fn = lambda coeffs: distort_coords(
-            self.knots, coeffs.reshape(self.powers.shape), self.powers
-        )
-        return vmap(distort_fn, -1, -1)(coeffs_vec).reshape(2, 3, 3, *charge.shape)
+        Equal to 3 * (distort_coords(knots, coeffs, powers) - knots), but evaluated on the
+        integer knots {-1, 0, 1} with each monomial's coefficient rescaled by 3^(1 - degree),
+        so no shift is ever added to or subtracted from a rounded 1/3. Convolutions and the
+        polynomial run at HIGHEST precision so GPUs do not truncate them to TF32. That setting
+        is a no-op on CPU (bit-identical); its effect on GPU has not yet been measured.
+        """
+        with jax.default_matmul_precision("highest"):
+            spatial_features = self.spatial_encoder(charge)
+            coeffs = self.bleed_encoder(spatial_features)
+
+            xpows, ypows = self.powers
+            int_knots = np.round(3 * self.knots)  # exactly {-1, 0, 1}
+            pow_base = int_knots[0][None] ** xpows[:, None, None]
+            pow_base *= int_knots[1][None] ** ypows[:, None, None]  # (n_terms, 3, 3)
+            scale = 3.0 ** (1 - xpows - ypows)  # 3, 1, 1/3 for degrees 0, 1, 2
+
+            coeffs = coeffs.reshape(*self.powers.shape, *charge.shape)  # (2, n_terms, npix, npix)
+            coeffs = coeffs * scale[None, :, None, None].astype(coeffs.dtype)
+            return np.einsum(
+                "abij,bxy->axyij", coeffs, pow_base.astype(coeffs.dtype), precision="highest"
+            )
+
+    def predict_coords(self, charge):
+        """Predicts the distorted subpixel coordinates, in pixels (for visualisation)."""
+        return self.knots[:, :, :, None, None] + self.predict_deltas(charge) / 3
 
     def predict_kernels(self, charge):
         """Predict spatially adaptive transposed convolution kernels."""
-        coords = self.predict_coords(charge)
-        kernels = calc_kernels(coords)
-        return kernels
+        return calc_kernels(self.predict_deltas(charge))
 
     def __call__(self, charge):
         return self.predict_kernels(charge)
@@ -516,14 +505,21 @@ class NonLinearRamp(zdx.Base):
     def predict_kernels(self, charge):
         # NOTE: This is just for visualisation purposes, and preform redundant calcs
         # it should not be used during normal operation
-        return self.kernel_model(charge, self.ff_model.sensitivity)
+        return self.kernel_model.predict_kernels(charge)
 
     def predict_coords(self, charge):
         # NOTE: This is just for visualisation purposes, and preform redundant calcs
         # it should not be used during normal operation
-        return self.kernel_model(charge, self.ff_model.sensitivity)
+        return self.kernel_model.predict_coords(charge)
 
-    def build_ramp(self, illuminance, charge):
+    def build_charge_increments(self, illuminance, charge):
+        """Charge accumulated since reset at each of the time_steps + 1 samples, shape
+        (time_steps + 1, npix, npix), in units of norm, with sensitivity applied.
+
+        ``charge`` (the reset pedestal, in units of norm) drives the kernel model but is not
+        added to the output, so the up-the-ramp increments never carry the ~12.5 kDN pedestal
+        and keep their float32 precision.
+        """
         # Normalise by the time-steps and apply the sensitivity
         illuminance /= self.time_steps
         sensitivity = self.ff_model.sensitivity
@@ -532,36 +528,44 @@ class NonLinearRamp(zdx.Base):
         if not self.use_charge:
             charge = np.zeros_like(charge)
 
+        zero = np.zeros_like(charge)
+
         # Evolve the charge
         if self.bleed:
 
-            def step(charge, _):
-                kernels = self.kernel_model(charge)
-                new_charge = charge + apply_kernels_stride(illuminance, kernels)
-                return new_charge, new_charge
+            def step(dq, _):
+                kernels = self.kernel_model(charge + dq)
+                new_dq = dq + apply_kernels_stride(illuminance, kernels)
+                return new_dq, new_dq
 
-            _, steps = scan(step, charge, xs=None, length=self.time_steps)
-            charges = np.concatenate([charge[None], steps], axis=0)
+            _, steps = scan(step, zero, xs=None, length=self.time_steps)
 
         else:
             # Exactly the bleed branch with zero migration: each step adds the pixel's summed
-            # subpixel illuminance to the initial charge (sensitivity is applied once, below).
+            # subpixel illuminance (sensitivity is applied once, below).
             step = dlu.downsample(illuminance, 3, mean=False)
-            steps = charge + np.cumsum(np.array([step for _ in range(self.time_steps)]), axis=0)
-            charges = np.concatenate([charge[None], steps], axis=0)
+            steps = np.cumsum(np.array([step for _ in range(self.time_steps)]), axis=0)
+
+        increments = np.concatenate([zero[None], steps], axis=0)
 
         # Apply pixel sensitivity
-        charges = charges * dlu.downsample(sensitivity, 3)
+        return increments * dlu.downsample(sensitivity, 3)
 
-        if self.use_charge:
-            return charges
-        return charges + charge  # NOTE THIS IS CURRENTLY BROKEN
+    def evolve_illuminance_split(self, illuminance, charge, ngroups):
+        """Return (pedestal, increments): the reset pedestal with pixel sensitivity applied,
+        shape (npix, npix), and the charge added since reset at each group, shape
+        (ngroups, npix, npix). The full ramp is pedestal[None] + increments.
+
+        Keeping them apart lets ReadModel.read_slopes difference the groups without first
+        adding and then cancelling the pedestal, which in float32 costs ~12 bits.
+        """
+        increments = self.build_charge_increments(illuminance / self.norm, charge / self.norm)
+        delta = self.norm * interp_ramp(increments, ngroups)
+        if not self.use_charge:
+            return np.zeros_like(charge), delta
+        return charge * dlu.downsample(self.ff_model.sensitivity, 3), delta
 
     def evolve_illuminance(self, illuminance, charge, ngroups):
-        # Normalise the Illuminance and charge
-        illuminance = illuminance / self.norm
-        charge = charge / self.norm
-
-        # Evolve the charge
-        ramp = self.build_ramp(illuminance, charge)
-        return self.norm * interp_ramp(ramp, ngroups)
+        """The full up-the-ramp charge, shape (ngroups, npix, npix)."""
+        pedestal, delta = self.evolve_illuminance_split(illuminance, charge, ngroups)
+        return pedestal[None] + delta
