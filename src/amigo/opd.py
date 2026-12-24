@@ -7,6 +7,7 @@ an OPD neither rebuilds its basis nor removes any modes.
 
 from copy import copy
 import equinox as eqx
+import jax
 import jax.numpy as np
 import numpy as onp
 from jax import Array, vmap
@@ -40,7 +41,9 @@ class FourierOPD(zdx.Transform):
     def __init__(self, n_modes, npix, x=None, *, alias=None):
         self.x = x
         self.alias = alias
-        self.kx, self.ky = dlu.fourier_kernels(n_modes, npix)
+        # Built at start-up, outside the model methods, so protect the matrix product here.
+        with jax.default_matmul_precision("highest"):
+            self.kx, self.ky = dlu.fourier_kernels(n_modes, npix)
 
     def fwd(self, x, **context):
         if x.ndim != 3 or x.shape[1:] != (self.kx.shape[1], self.ky.shape[1]):

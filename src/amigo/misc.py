@@ -1,4 +1,5 @@
 import math
+from functools import wraps
 
 import jax
 from jax import numpy as np, scipy as jsp
@@ -19,6 +20,21 @@ if jax.config.read("jax_enable_x64"):
     BIG = np.finfo(np.float64).max / 1e1
 else:
     BIG = np.finfo(np.float32).max / 1e1
+
+
+def highest_matmul_precision(fn):
+    """Run fn with float32 and complex64 matrix products and convolutions at full precision.
+
+    By default XLA runs them in TF32 on NVIDIA cards, keeping about 10 bits of the mantissa.
+    The setting does not apply to float64 inputs, and the global JAX config is left alone.
+    """
+
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with jax.default_matmul_precision("highest"):
+            return fn(*args, **kwargs)
+
+    return wrapped
 
 
 def calc_laplacian(arr):
@@ -290,6 +306,7 @@ def interp(image, knot_coords, sample_coords, method="linear", fill=0.0):
 
 
 @eqx.filter_jit
+@highest_matmul_precision
 def interp_ramp(ramp, ngroups, method="cubic2", extrap=True):
     # Assumes that the ramp time samples are from 0 to 1.
     ts = np.linspace(0, 1, len(ramp))
