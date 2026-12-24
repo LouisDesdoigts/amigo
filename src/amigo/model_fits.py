@@ -11,7 +11,14 @@ from jax import lax, vmap
 
 # import pkg_resources as pkg
 from importlib import resources
-from .misc import find_position, get_pos, gen_surface, primary_offset, spectral_weights
+from .misc import (
+    find_position,
+    get_pos,
+    gen_surface,
+    highest_matmul_precision,
+    primary_offset,
+    spectral_weights,
+)
 from .ramp_models import Ramp
 from .optical_models import gen_powers
 from .opd import apply_opds
@@ -525,6 +532,7 @@ class ModelFit(Exposure):
         slope = model.get(self.map_param("spectra"))
         return wavels, spectral_weights(filt_weights, slope)
 
+    @highest_matmul_precision
     def model_wfs(self, model, return_wf=True):
         """Optical fields (before the subpixel intensity averaging), or the spectral Intensity
         images with return_wf=False, which is what the PSF is built from."""
@@ -542,9 +550,11 @@ class ModelFit(Exposure):
             wavels, pos, weights, return_wf=return_wf, return_intensity=not return_wf
         )
 
+    @highest_matmul_precision
     def model_psf(self, model):
         return self.model_wfs(model, return_wf=False).to_psf()
 
+    @highest_matmul_precision
     def model_illuminance(self, psf, model):
         flux = self.ngroups * 10 ** model.fluxes[self.get_key("fluxes")]
         # This exposure's rotation, on top of the detector's (the NRM sits in the pupil wheel, which
@@ -668,6 +678,7 @@ class SplineVisFit(PointFit):
         coefficients = model.vis[self.get_key("vis")]
         return model.vis_model.model_vis(intensity, coefficients, self.filter)
 
+    @highest_matmul_precision
     def model_psf(self, model):
         intensity = self.model_wfs(model, return_wf=False)
         return self.model_vis(intensity, model)
@@ -764,6 +775,7 @@ class FlatFit(ModelFit):
         # Else its global
         return param
 
+    @highest_matmul_precision
     def model_illuminance(self, model):
         # Get the pixel scale (arcseconds)
         pixel_scale = model.optics.psf_pixel_scale / model.optics.oversample
@@ -826,6 +838,7 @@ class DarkFit(ModelFit):
     #         return self.key
     #     return super().get_key(param)
 
+    @highest_matmul_precision
     def model_illuminance(self, model):
         """
         There is no illuminance! Haha!
