@@ -49,15 +49,25 @@ def distort_coords(coords, coeffs, pows):
     return coords + distortion
 
 
+def resampling_grids(npixels, factor):
+    """(knots, samples) to interpolate an npixels image onto factor times as many pixels.
+
+    Both are (2, n, n) coordinates in units of the fine pixel, built from exact integers and
+    halves, so they share a centre in float32 as in float64. linspace (dlu.pixel_coords) offsets
+    the two float32 grids by about 1e-5 pixel, which moves every star.
+    """
+    knots = (np.arange(npixels) - (npixels - 1) / 2) * factor
+    samples = np.arange(npixels * factor) - (npixels * factor - 1) / 2
+    return np.array(np.meshgrid(knots, knots)), np.array(np.meshgrid(samples, samples))
+
+
 def resample_intensity(field, factor):
     """Interpolate a complex field, then average its subpixel intensities.
 
     The output keeps the input shape and pixel scale. Real and imaginary
     components are interpolated separately; no optical phase is reconstructed.
     """
-    npixels = field.shape[-1]
-    knots = dlu.pixel_coords(npixels, 2)
-    samples = dlu.pixel_coords(npixels * factor, 2)
+    knots, samples = resampling_grids(field.shape[-1], factor)
     real = interp(field.real, knots, samples, "cubic2")
     imag = interp(field.imag, knots, samples, "cubic2")
     return dlu.downsample(real**2 + imag**2, factor, mean=True)
@@ -813,9 +823,7 @@ class AMIOptics(dl.AngularOpticalSystem):
             return wf
         if self.psf_interpolation == "intensity":
             # Retain the explicit legacy option for comparisons with saved fits.
-            npixels = wf.phasor.shape[-1]
-            knots = dlu.pixel_coords(npixels, 2)
-            samples = dlu.pixel_coords(npixels * self.psf_upsample, 2)
+            knots, samples = resampling_grids(wf.phasor.shape[-1], self.psf_upsample)
             intensity = interp(wf.psf, knots, samples, "cubic2")
             intensity = dlu.downsample(intensity, self.psf_upsample, mean=True)
             return np.where(intensity < 0, 0.0, intensity)
